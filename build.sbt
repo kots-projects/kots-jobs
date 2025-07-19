@@ -15,7 +15,7 @@ lazy val commonSettings = Seq(
 lazy val root = (project in file("."))
   .settings(commonSettings)
   .settings(name := "kots-jobs", publish / skip := true)
-  .aggregate(core, mem, bound, prometheus, security, http)
+  .aggregate(core, mem, bound, prometheus, security, http, stream, interop)
 
 lazy val core = project
   .in(file("modules/core"))
@@ -29,6 +29,20 @@ lazy val mem = project
   .settings(name := "kots-jobs-mem")
   .settings(libraryDependencies ++= Seq(messagingMem, cacheMem))
   .dependsOn(core % "compile->compile;test->test")
+
+lazy val stream = project
+  .in(file("modules/stream"))
+  .settings(commonSettings)
+  .settings(name := "kots-jobs-stream")
+  .settings(libraryDependencies += fs2Core)
+  .dependsOn(core % "compile->compile;test->test", mem % "test->compile")
+
+lazy val interop = project
+  .in(file("modules/interop"))
+  .settings(commonSettings)
+  .settings(name := "kots-jobs-interop")
+  .settings(libraryDependencies ++= Seq(zio, zioInteropCats))
+  .dependsOn(core % "compile->compile;test->test", mem % "test->compile")
 
 lazy val http = project
   .in(file("modules/http"))
