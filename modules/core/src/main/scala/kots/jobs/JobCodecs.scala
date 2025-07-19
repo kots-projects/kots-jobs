@@ -127,12 +127,14 @@ object JobCodecs {
             value.result.fold("")(bytes => encoder.encodeToString(bytes)),
             value.error.fold("")(_.kind),
             value.error.fold("")(_.description),
+            value.error.flatMap(_.trace).getOrElse(""),
+            value.error.fold("")(_.expected.toString),
           )
         )
 
       def decode(text: String): Either[CodecError, JobRecord] =
         for {
-          parts <- split(text, 7)
+          parts <- split(text, 9)
           state <- JobState.byName(parts(2)).toRight(CodecError("not a known state"))
           attempt <- parts(3).toIntOption.toRight(CodecError("not an attempt number"))
           result <- bytesOf(parts(4))
@@ -142,7 +144,16 @@ object JobCodecs {
           state,
           attempt,
           result,
-          if (parts(5).isEmpty) None else Some(JobError(parts(5), parts(6))),
+          if (parts(5).isEmpty) None
+          else
+            Some(
+              JobError(
+                parts(5),
+                parts(6),
+                Some(parts(7)).filter(_.nonEmpty),
+                parts(8) == "true",
+              )
+            ),
         )
     }
 
