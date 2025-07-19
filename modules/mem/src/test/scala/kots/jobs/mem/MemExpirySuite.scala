@@ -26,7 +26,7 @@ class MemExpirySuite extends CatsEffectSuite {
           for {
             ids <- JobIds.counting[IO]("job")
             result <- new Client(producer, ids, store).submit(echo, "one")
-            _ <- Worker.step(consumer, Registry.empty[IO].register(echo), store)
+            _ <- Worker(consumer, Registry.empty[IO].register(echo), store).step
             _ <- IO.sleep(waiting)
             out <- result.poll
             state <- result.state
