@@ -15,7 +15,7 @@ lazy val commonSettings = Seq(
 lazy val root = (project in file("."))
   .settings(commonSettings)
   .settings(name := "kots-jobs", publish / skip := true)
-  .aggregate(core, mem, bound, prometheus)
+  .aggregate(core, mem, bound, prometheus, security)
 
 lazy val core = project
   .in(file("modules/core"))
@@ -29,6 +29,13 @@ lazy val mem = project
   .settings(name := "kots-jobs-mem")
   .settings(libraryDependencies ++= Seq(messagingMem, cacheMem))
   .dependsOn(core % "compile->compile;test->test")
+
+lazy val security = project
+  .in(file("modules/security"))
+  .settings(commonSettings)
+  .settings(name := "kots-jobs-security")
+  .settings(libraryDependencies += oauth2Jose)
+  .dependsOn(core % "compile->compile;test->test", mem % "test->compile")
 
 lazy val prometheus = project
   .in(file("modules/prometheus"))
