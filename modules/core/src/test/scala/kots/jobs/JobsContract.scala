@@ -2003,6 +2003,119 @@ abstract class JobsContract extends CatsEffectSuite {
     assert(EventCodec.parse("sent:notatime:a:b::").isEmpty)
   }
 
+  test("a beat left running fires without being ticked by hand") {
+    withRig { rig =>
+      (runs, leases).tupled.flatMap { shared =>
+        val settings = BeatSettings.default.holdingFor(10.seconds).looking(20.millis)
+        val beating = beatSharing(rig, "one", settings, shared)
+        val entry = Entry.of[IO, String, String]("served", Schedule.Every(1.hour), Signature.of(echo), "one")
+        for {
+          now <- IO.realTimeInstant
+          _ <- shared._1.put("served", LastRun(now.minusSeconds(60), now.minusMillis(1)))
+          taken <- beating.serve(List(entry)).use(_ => rig.work(within = 10.seconds))
+          held <- shared._2.get("beat")
+        } yield {
+          assertEquals(taken, 1, "a running beat published nothing")
+          assertEquals(held, None, "a released beat kept its lease")
+        }
+      }
+    }
+  }
+
+  test("a worker that announces itself is present, and absent once it stops") {
+    withRig { rig =>
+      presences.map(Roster(_)).flatMap { roster =>
+        val presence = Presence("announcer", rig.destination, java.time.Instant.EPOCH)
+        for {
+          during <- Roster
+            .announcing(roster, presence, 20.millis)
+            .use(_ => IO.sleep(50.millis) *> roster.present(List("announcer")))
+          after <- roster.present(List("announcer"))
+        } yield {
+          assertEquals(during.map(_.worker), List("announcer"))
+          assert(during.headOption.exists(_.beatingAt.isAfter(java.time.Instant.EPOCH)), "it never beat")
+          assertEquals(after, Nil, "a worker that stopped is still listed")
+        }
+      }
+    }
+  }
+
+  test("a control desk left running answers without being stepped by hand") {
+    withRig { rig =>
+      desk(rig, "served").flatMap { d =>
+        for {
+          answers <- d.desk.serve.use(_ => d.bus.ask(List(d.name), Command.Ping, 10.seconds))
+          _ <- rig.admin.delete(Destination(s"${rig.destination.name}-control-served")).attempt
+        } yield assertEquals(answers, List(Answer("served", Some(Reply.Ok: Reply))))
+      }
+    }
+  }
+
+  test("a group can be joined, and a member that failed raises there") {
+    withRig { rig =>
+      val group = Group.ofAll(
+        Codecs.number,
+        List(1, 2, 3).map(n => Signature.of(double, n)),
+      )
+      for {
+        result <- rig.client.submit(group, 0)
+        states <- result.states
+        _ <- rig.work(jobs = 3)
+        joined <- result.join(10.seconds, 10.millis)
+        _ <- result.forget
+        after <- result.states
+      } yield {
+        assertEquals(states, List.fill(3)(JobState.Pending: JobState))
+        assertEquals(joined, List(2, 4, 6))
+        assertEquals(after, List.fill(3)(JobState.Pending: JobState), "forgetting left records behind")
+      }
+    }
+  }
+
+  test("a group whose member failed raises when it is joined") {
+    withRig { rig =>
+      val group = Group.ofAll(
+        Codecs.text,
+        List(
+          Signature.of(echo, "one"),
+          Signature
+            .of(secretive, "two")
+            .withOptions(JobOptions.default.acknowledgingEarly.withMaxAttempts(1)),
+        ),
+      )
+      for {
+        result <- rig.client.submit(group, "")
+        _ <- rig.workWith(rig.retryingWorker(registry), jobs = 2)
+        raised <- result.join(5.seconds, 10.millis).attempt
+        outcomes <- result.outcomes
+      } yield {
+        assertEquals(raised.left.toOption.map(_.getClass), Some(classOf[JobDidNotSucceed]))
+        assertEquals(outcomes.map(_.map(_.isRight)), List(Some(true), Some(false)))
+      }
+    }
+  }
+
+  test("a feed told to two places tells both of them") {
+    Ref.of[IO, List[JobEvent]](Nil).flatMap { first =>
+      Ref.of[IO, List[JobEvent]](Nil).flatMap { second =>
+        val feed = Events.both(Events.held(first), Events.held(second))
+        val event = JobEvent.WorkerOnline("w", java.time.Instant.EPOCH)
+        for {
+          _ <- feed.emit(event)
+          one <- first.get
+          two <- second.get
+        } yield {
+          assertEquals(one, List(event))
+          assertEquals(two, List(event))
+        }
+      }
+    }
+  }
+
+  test("a feed that does nothing does nothing") {
+    Events.noop[IO].emit(JobEvent.WorkerOnline("w", java.time.Instant.EPOCH)).map(out => assertEquals(out, ()))
+  }
+
   test("a drained destination hands out nothing and reports no depth") {
     withRig { rig =>
       for {
