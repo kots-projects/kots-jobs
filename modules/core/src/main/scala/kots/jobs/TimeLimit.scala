@@ -1,0 +1,11 @@
+package kots.jobs
+
+import scala.concurrent.duration.FiniteDuration
+
+/** Raised where a job was given time to clean up and did not finish. */
+final case class SoftTimeLimitExceeded(task: TaskName, limit: FiniteDuration)
+  extends RuntimeException(s"${task.value} passed its soft limit of $limit")
+
+/** Raised where a job was stopped outright for running too long. */
+final case class TimeLimitExceeded(task: TaskName, limit: FiniteDuration)
+  extends RuntimeException(s"${task.value} passed its hard limit of $limit")
