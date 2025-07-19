@@ -14,6 +14,9 @@ trait Task[F[_], A, B] { self =>
   /** The options this task is submitted under unless a caller says otherwise. */
   def options: JobOptions = JobOptions.default
 
+  /** What this task writes its arguments in and will read them back from. */
+  def contentType: ContentType = ContentType.default
+
   /** Whether a failure of this kind is worth offering the job again for. */
   def retryable(error: Throwable): Boolean = true
 
@@ -23,6 +26,8 @@ trait Task[F[_], A, B] { self =>
       val name: TaskName = self.name
 
       override def retryable(error: Throwable): Boolean = self.retryable(error)
+
+      override val contentType: ContentType = self.contentType
 
       def prepare(payload: Array[Byte]): Either[JobFailure, F[Array[Byte]]] =
         self.args
@@ -59,6 +64,12 @@ object Task {
 /** A task whose argument and result are bytes, so many can share a registry. */
 trait ErasedTask[F[_]] {
   def name: TaskName
+
+  /** What this task reads its arguments from. */
+  def contentType: ContentType = ContentType.default
+
+  /** Whether arguments written this way are ones this task will read. */
+  def accepts(offered: ContentType): Boolean = offered == contentType
 
   /** Whether a failure of this kind is worth offering the job again for. */
   def retryable(error: Throwable): Boolean = true

@@ -13,6 +13,8 @@ object Dependencies {
   val messagingMem = "kots.messaging" %% "kots-messaging-mem" % siblingVersion
   val cacheCore = "kots.cache" %% "kots-cache-core" % siblingVersion
   val cacheMem = "kots.cache" %% "kots-cache-mem" % siblingVersion
+  val cacheRedis = "kots.cache" %% "kots-cache-redis" % siblingVersion
+  val messagingAmqp = "kots.messaging" %% "kots-messaging-amqp" % siblingVersion
   val oauth2Jose = "kots.oauth2" %% "oauth2-jose" % siblingVersion
 
   val scala213 = "2.13.18"

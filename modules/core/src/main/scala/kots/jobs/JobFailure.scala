@@ -15,6 +15,14 @@ object JobFailure {
   /** The arguments do not parse and never will; the description omits them. */
   final case class Undecodable(name: TaskName)
     extends JobFailure(s"arguments do not parse for ${name.value}")
+
+  /** The arguments arrived in a form this task will not read. */
+  final case class ContentTypeRefused(name: TaskName, offered: ContentType)
+    extends JobFailure(s"${name.value} will not read ${offered.value}")
+
+  /** The table names no destination for this task. */
+  final case class Unroutable(name: TaskName, destination: String)
+    extends JobFailure(s"no producer open for ${name.value} at $destination")
 }
 
 /** Raised inside a job that was told to stop while it was running. */

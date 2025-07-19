@@ -87,6 +87,9 @@ final class Worker[F[_]] private (
     val work =
       for {
         task <- F.fromOption(registry.lookup(job.task), JobFailure.UnknownTask(job.task))
+        _ <- F.raiseUnless(task.accepts(job.contentType))(
+          JobFailure.ContentTypeRefused(job.task, job.contentType)
+        )
         running <- F.fromEither(task.prepare(job.args))
         _ <-
           if (job.options.trackStarted)
