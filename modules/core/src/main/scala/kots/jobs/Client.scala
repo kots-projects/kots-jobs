@@ -82,6 +82,10 @@ final class Client[F[_]] private (
       _ <- producer.send(routed(envelope.message, route))
     } yield new JobResult(last, chain.resultCodec, store)
 
+  /** Publishes one signature, on its own argument where it has one. */
+  def submit[A, B](signature: Signature[F, A, B], value: A): F[JobResult[F, B]] =
+    submit(signature.task, signature.bound.getOrElse(value), signature.options, signature.stamps)
+
   /** Publishes every member of a group at once. */
   def submit[A, B](group: Group[F, A, B], value: A): F[GroupResult[F, B]] =
     published(group, value, None).map(ids => new GroupResult(ids, group.resultCodec, store))

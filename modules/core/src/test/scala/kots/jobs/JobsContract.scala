@@ -8,6 +8,7 @@ import kots.cache.mem.MemCache
 import kots.messaging._
 import munit.CatsEffectSuite
 
+import java.time.{Instant, ZoneId}
 import java.util.UUID
 
 import scala.concurrent.duration._
@@ -1394,6 +1395,185 @@ abstract class JobsContract extends CatsEffectSuite {
     assertEquals(read.map(_.produced.keySet), Right(Set(0, 2)))
     assertEquals(read.map(_.inOrder.map(new String(_, "UTF-8"))), Right(List("a", "c")))
     assert(JobCodecs.chordState.decode("not a barrier").isLeft)
+  }
+
+  /** Where a beat remembers what it fired. A bound tier may give its own. */
+  def runs: IO[Cache[IO, String, LastRun]] = MemCache.of[IO, String, LastRun]
+
+  /** Where a beat's right to fire is held. A bound tier may give its own. */
+  def leases: IO[Cache[IO, String, Lease]] = MemCache.of[IO, String, Lease]
+
+  private def beat(rig: Rig, holder: String, settings: BeatSettings): IO[Beat[IO]] =
+    (runs, leases).tupled.map { case (r, l) =>
+      Beat(rig.client, r, l, ZoneId.of("UTC"), holder, settings)
+    }
+
+  private def beatSharing(
+    rig: Rig,
+    holder: String,
+    settings: BeatSettings,
+    shared: (Cache[IO, String, LastRun], Cache[IO, String, Lease]),
+  ): Beat[IO] =
+    Beat(rig.client, shared._1, shared._2, ZoneId.of("UTC"), holder, settings)
+
+  test("a beat starts a new entry's clock rather than firing it at once") {
+    withRig { rig =>
+      val entry = Entry.of[IO, String, String]("fresh", Schedule.Every(1.hour), Signature.of(echo), "one")
+      for {
+        beating <- beat(rig, "one", BeatSettings.default)
+        first <- beating.tick(List(entry))
+        second <- beating.tick(List(entry))
+      } yield {
+        assertEquals(first, Nil, "a new entry fired before its first interval")
+        assertEquals(second, Nil)
+      }
+    }
+  }
+
+  test("a beat fires an entry once it is due and publishes its job") {
+    withRig { rig =>
+      (runs, leases).tupled.flatMap { shared =>
+        val beating = beatSharing(rig, "one", BeatSettings.default.holdingFor(10.seconds), shared)
+        val entry = Entry.of[IO, String, String]("greet", Schedule.Every(1.hour), Signature.of(echo), "one")
+        for {
+          registered <- beating.tick(List(entry))
+          now <- IO.realTimeInstant
+          _ <- shared._1.put("greet", LastRun(now.minusSeconds(60), now.minusMillis(1)))
+          fired <- beating.tick(List(entry))
+          taken <- rig.work()
+        } yield {
+          assertEquals(registered, Nil, "a new entry fired before its first interval")
+          assertEquals(fired, List("greet"))
+          assertEquals(taken, 1)
+        }
+      }
+    }
+  }
+
+  test("an entry does not fire twice inside one interval") {
+    withRig { rig =>
+      (runs, leases).tupled.flatMap { shared =>
+        val beating = beatSharing(rig, "one", BeatSettings.default.holdingFor(10.seconds), shared)
+        val entry = Entry.of[IO, String, String]("paced", Schedule.Every(1.hour), Signature.of(echo), "one")
+        for {
+          now <- IO.realTimeInstant
+          _ <- shared._1.put("paced", LastRun(now.minusSeconds(60), now.minusMillis(1)))
+          fired <- beating.tick(List(entry))
+          again <- beating.tick(List(entry))
+        } yield {
+          assertEquals(fired, List("paced"))
+          assertEquals(again, Nil, "an entry fired twice inside its interval")
+        }
+      }
+    }
+  }
+
+  test("two beats over one schedule fire each tick once") {
+    withRig { rig =>
+      (runs, leases).tupled.flatMap { shared =>
+        val settings = BeatSettings.default.holdingFor(10.seconds)
+        val one = beatSharing(rig, "one", settings, shared)
+        val two = beatSharing(rig, "two", settings, shared)
+        val entry = Entry.of[IO, String, String]("shared", Schedule.Every(1.hour), Signature.of(echo), "one")
+        for {
+          now <- IO.realTimeInstant
+          _ <- shared._1.put("shared", LastRun(now.minusSeconds(60), now.minusMillis(1)))
+          a <- one.tick(List(entry))
+          b <- two.tick(List(entry))
+          taken <- rig.work(jobs = 1)
+          more <- rig.step
+        } yield {
+          assertEquals(a, List("shared"), "the first beat did not fire")
+          assertEquals(b, Nil, "the second beat fired the same tick")
+          assertEquals(taken, 1)
+          assertEquals(more, None, "a second job was published for one tick")
+        }
+      }
+    }
+  }
+
+  test("a beat that gives up its lease lets another take over") {
+    withRig { rig =>
+      (runs, leases).tupled.flatMap { shared =>
+        val settings = BeatSettings.default.holdingFor(10.seconds)
+        val one = beatSharing(rig, "one", settings, shared)
+        val two = beatSharing(rig, "two", settings, shared)
+        for {
+          first <- one.claim
+          blocked <- two.claim
+          _ <- one.release
+          after <- two.claim
+        } yield {
+          assertEquals(first, true)
+          assertEquals(blocked, false)
+          assertEquals(after, true, "a released lease was not free to take")
+        }
+      }
+    }
+  }
+
+  test("a lapsed lease is taken by whoever asks next") {
+    withRig { rig =>
+      (runs, leases).tupled.flatMap { shared =>
+        val settings = BeatSettings.default.holdingFor(1.milli)
+        val one = beatSharing(rig, "one", settings, shared)
+        val two = beatSharing(rig, "two", settings, shared)
+        for {
+          first <- one.claim
+          _ <- IO.sleep(30.millis)
+          after <- two.claim
+        } yield {
+          assertEquals(first, true)
+          assertEquals(after, true, "a lapsed lease was still held")
+        }
+      }
+    }
+  }
+
+  test("a beat resumed after an outage fires once, not once per missed tick") {
+    withRig { rig =>
+      (runs, leases).tupled.flatMap { shared =>
+        val settings = BeatSettings.default.holdingFor(10.seconds)
+        val beating = beatSharing(rig, "one", settings, shared)
+        val entry = Entry.of[IO, String, String]("hourly", Schedule.Cron.hourly(0), Signature.of(echo), "one")
+        val longAgo = LastRun(Instant.parse("2020-01-01T00:00:00Z"), Instant.parse("2020-01-01T01:00:00Z"))
+        for {
+          _ <- shared._1.put("hourly", longAgo)
+          fired <- beating.tick(List(entry))
+          again <- beating.tick(List(entry))
+          taken <- rig.work(jobs = 1)
+          more <- rig.step
+        } yield {
+          assertEquals(fired, List("hourly"))
+          assertEquals(again, Nil, "a gap fired once per missed tick")
+          assertEquals(taken, 1)
+          assertEquals(more, None)
+        }
+      }
+    }
+  }
+
+  test("a beat that remembers its last run does not fire it again on restart") {
+    withRig { rig =>
+      (runs, leases).tupled.flatMap { shared =>
+        val settings = BeatSettings.default.holdingFor(10.seconds)
+        val before = beatSharing(rig, "one", settings, shared)
+        val after = beatSharing(rig, "two", settings, shared)
+        val entry = Entry.of[IO, String, String]("daily", Schedule.Every(1.hour), Signature.of(echo), "one")
+        for {
+          now <- IO.realTimeInstant
+          _ <- shared._1.put("daily", LastRun(now.minusSeconds(60), now.minusMillis(1)))
+          fired <- before.tick(List(entry))
+          _ <- before.release
+          restarted <- after.tick(List(entry))
+          held <- shared._1.get("daily")
+        } yield {
+          assertEquals(fired, List("daily"))
+          assertEquals(restarted, Nil, "a restarted beat fired what was already done")
+          assert(held.isDefined, "the beat forgot what it fired")
+        }
+      }
+    }
   }
 
   test("a drained destination hands out nothing and reports no depth") {
