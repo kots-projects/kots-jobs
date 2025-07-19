@@ -21,10 +21,12 @@ lazy val core = project
   .in(file("modules/core"))
   .settings(commonSettings)
   .settings(name := "kots-jobs-core")
+  .settings(libraryDependencies ++= Seq(messagingCore, cacheCore))
 
 lazy val mem = project
   .in(file("modules/mem"))
   .settings(commonSettings)
   .settings(name := "kots-jobs-mem")
+  .settings(libraryDependencies ++= Seq(messagingMem, cacheMem))
   .dependsOn(core % "compile->compile;test->test")
 
