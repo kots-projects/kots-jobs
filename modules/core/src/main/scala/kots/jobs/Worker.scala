@@ -1,109 +1,33 @@
 package kots.jobs
 
-import cats.MonadThrow
 import cats.effect.kernel.{Ref, Resource, Temporal}
 import cats.syntax.all._
 import kots.cache.Cache
-import kots.messaging.{Consumer, Delivery, Envelope, Handling, Semantics, Settlement}
+import kots.messaging._
 
 import scala.concurrent.duration.FiniteDuration
 
 /** Runs the jobs a consumer hands out and records what became of them. */
-object Worker {
+final class Worker[F[_]] private (
+  consumer: Consumer[F, Array[Byte]],
+  registry: Registry[F],
+  store: Cache[F, JobId, JobRecord],
+  settings: WorkerSettings,
+  republish: Option[Producer[F, Array[Byte]]],
+  entropy: Entropy[F],
+)(implicit F: Temporal[F]) {
 
-  /** A job that will never parse is parked; anything else may be tried again. */
-  val handling: Handling =
-    Handling.default.copy(onError = {
-      case _: JobFailure => Settlement.DeadLetter
-      case _ => Settlement.Retry
-    })
-
-  /** The same, renewing the hold on a job at half the lease while it runs. */
-  def handlingFor(settings: WorkerSettings): Handling =
-    settings.lease.fold(handling)(lease => handling.renewingEvery(lease / 2))
-
-  /** Resolves one received message, runs it and records its outcome. */
-  def handle[F[_]](registry: Registry[F], store: Cache[F, JobId, JobRecord])(
-    envelope: Envelope[Array[Byte]]
-  )(implicit F: Temporal[F]): F[Settlement] =
-    F.fromEither(JobEnvelope.read(envelope)).flatMap(run(_, envelope.attempt, registry, store))
-
-  private def run[F[_]](
-    job: JobEnvelope,
-    attempt: Int,
-    registry: Registry[F],
-    store: Cache[F, JobId, JobRecord],
-  )(implicit F: Temporal[F]): F[Settlement] = {
-    val work =
-      for {
-        task <- F.fromOption(registry.lookup(job.task), JobFailure.UnknownTask(job.task))
-        running <- F.fromEither(task.prepare(job.args))
-        _ <-
-          if (job.options.trackStarted)
-            write(job, store, JobRecord.at(job.id, job.task, JobState.Started, attempt))
-          else F.unit
-        produced <- bounded(job, running)
-        _ <- write(job, store, JobRecord.succeeded(job.id, job.task, attempt, produced))
-      } yield Settlement.Done: Settlement
-
-    work.onError {
-      case failure: JobFailure =>
-        write(job, store, JobRecord.rejected(job.id, job.task, attempt, JobError.of(failure)))
-      case error =>
-        write(job, store, JobRecord.failed(job.id, job.task, attempt, JobError.of(error)))
-    }
-  }
-
-  /** The soft limit lets a job clean up; the hard one stops it outright. */
-  private def bounded[F[_]](job: JobEnvelope, work: F[Array[Byte]])(implicit
-    F: Temporal[F]
-  ): F[Array[Byte]] = {
-    def within(effect: F[Array[Byte]], limit: Option[FiniteDuration], raised: FiniteDuration => Throwable) =
-      limit.fold(effect)(bound => F.timeoutTo(effect, bound, F.raiseError[Array[Byte]](raised(bound))))
-
-    within(
-      within(work, job.options.softTimeLimit, SoftTimeLimitExceeded(job.task, _)),
-      job.options.hardTimeLimit,
-      TimeLimitExceeded(job.task, _),
-    )
-  }
-
-  private def write[F[_]](
-    job: JobEnvelope,
-    store: Cache[F, JobId, JobRecord],
-    record: JobRecord,
-  )(implicit F: MonadThrow[F]): F[Unit] =
-    if (job.options.ignoreResult) F.unit else Results.record(store, record).void
+  private val handling: Handling =
+    settings.lease.fold(Worker.handling)(lease => Worker.handling.renewingEvery(lease / 2))
 
   /** Takes one job if there is one, runs it and settles it as it asked. */
-  def step[F[_]](
-    consumer: Consumer[F, Array[Byte]],
-    registry: Registry[F],
-    store: Cache[F, JobId, JobRecord],
-    settings: WorkerSettings = WorkerSettings.default,
-  )(implicit F: Temporal[F]): F[Option[Envelope[Array[Byte]]]] =
-    consumer.receive.flatMap(_.traverse(settle(_, registry, store, settings)))
-
-  private def settle[F[_]](
-    delivery: Delivery[F, Array[Byte]],
-    registry: Registry[F],
-    store: Cache[F, JobId, JobRecord],
-    settings: WorkerSettings,
-  )(implicit F: Temporal[F]): F[Envelope[Array[Byte]]] = {
-    val late = JobEnvelope.read(delivery.envelope).fold(_ => true, _.options.acksLate)
-    if (late) Semantics.settleWith(delivery, handlingFor(settings))(handle(registry, store))
-    else delivery.ack *> handle(registry, store)(delivery.envelope).attempt.as(delivery.envelope)
-  }
+  def step: F[Option[Envelope[Array[Byte]]]] =
+    consumer.receive.flatMap(_.traverse(settle))
 
   /** Takes jobs until the destination is empty. */
-  def drain[F[_]](
-    consumer: Consumer[F, Array[Byte]],
-    registry: Registry[F],
-    store: Cache[F, JobId, JobRecord],
-    settings: WorkerSettings = WorkerSettings.default,
-  )(implicit F: Temporal[F]): F[Int] = {
+  def drain: F[Int] = {
     def loop(taken: Int): F[Int] =
-      step(consumer, registry, store, settings).flatMap {
+      step.flatMap {
         case Some(_) => loop(taken + 1)
         case None => F.pure(taken)
       }
@@ -111,18 +35,13 @@ object Worker {
   }
 
   /** Runs jobs until released; a release lets what is in flight finish. */
-  def serve[F[_]](
-    consumer: Consumer[F, Array[Byte]],
-    registry: Registry[F],
-    store: Cache[F, JobId, JobRecord],
-    settings: WorkerSettings = WorkerSettings.default,
-  )(implicit F: Temporal[F]): Resource[F, Unit] =
+  def serve: Resource[F, Unit] =
     Resource.eval(Ref.of[F, Boolean](true)).flatMap { running =>
       def loop: F[Unit] =
         running.get.flatMap {
           case false => F.unit
           case true =>
-            step(consumer, registry, store, settings).flatMap {
+            step.flatMap {
               case Some(_) => loop
               case None => F.sleep(settings.pollEvery) *> loop
             }
@@ -134,4 +53,128 @@ object Worker {
         )
         .void
     }
+
+  private def settle(delivery: Delivery[F, Array[Byte]]): F[Envelope[Array[Byte]]] = {
+    val late = JobEnvelope.read(delivery.envelope).fold(_ => true, _.options.acksLate)
+    if (late) Semantics.settleWith(delivery, handling)(handle)
+    else delivery.ack *> handle(delivery.envelope).attempt.as(delivery.envelope)
+  }
+
+  /** Resolves one received message, runs it and records its outcome. */
+  def handle(envelope: Envelope[Array[Byte]]): F[Settlement] =
+    F.fromEither(JobEnvelope.read(envelope)).flatMap(run)
+
+  private def run(job: JobEnvelope): F[Settlement] =
+    F.realTime.flatMap { now =>
+      if (job.expired(now))
+        write(job, JobRecord.at(job.id, job.task, JobState.Revoked, job.attempt))
+          .as(Settlement.Done: Settlement)
+      else attempt(job)
+    }
+
+  private def attempt(job: JobEnvelope): F[Settlement] = {
+    val work =
+      for {
+        task <- F.fromOption(registry.lookup(job.task), JobFailure.UnknownTask(job.task))
+        running <- F.fromEither(task.prepare(job.args))
+        _ <-
+          if (job.options.trackStarted)
+            write(job, JobRecord.at(job.id, job.task, JobState.Started, job.attempt))
+          else F.unit
+        produced <- bounded(job, running)
+        _ <- write(job, JobRecord.succeeded(job.id, job.task, job.attempt, produced))
+      } yield Settlement.Done: Settlement
+
+    work.handleErrorWith {
+      case failure: JobFailure =>
+        write(job, JobRecord.rejected(job.id, job.task, job.attempt, JobError.of(failure))) *>
+          F.raiseError[Settlement](failure)
+      case error => failed(job, error)
+    }
+  }
+
+  /** A failure that may be tried again is re-offered; the last one stands. */
+  private def failed(job: JobEnvelope, error: Throwable): F[Settlement] = {
+    val retryable = registry.lookup(job.task).forall(_.retryable(error))
+    (republish, retryable && job.mayRetry) match {
+      case (Some(producer), true) =>
+        for {
+          _ <- write(job, JobRecord.at(job.id, job.task, JobState.Retry, job.attempt))
+          delay <- job.options.retryAfter.fold(
+            JobOptions.retryBackoff.next[F](job.attempt)(F, entropy)
+          )(F.pure)
+          _ <- producer.sendAfter(job.nextAttempt.message, delay)
+        } yield Settlement.Done: Settlement
+      case _ =>
+        write(job, JobRecord.failed(job.id, job.task, job.attempt, JobError.of(error))) *>
+          F.raiseError[Settlement](error)
+    }
+  }
+
+  /** The soft limit lets a job clean up; the hard one stops it outright. */
+  private def bounded(job: JobEnvelope, work: F[Array[Byte]]): F[Array[Byte]] = {
+    def within(
+      effect: F[Array[Byte]],
+      limit: Option[FiniteDuration],
+      raised: FiniteDuration => Throwable,
+    ): F[Array[Byte]] =
+      limit.fold(effect)(bound => F.timeoutTo(effect, bound, F.raiseError[Array[Byte]](raised(bound))))
+
+    within(
+      within(work, job.options.softTimeLimit, SoftTimeLimitExceeded(job.task, _)),
+      job.options.hardTimeLimit,
+      TimeLimitExceeded(job.task, _),
+    )
+  }
+
+  private def write(job: JobEnvelope, record: JobRecord): F[Unit] =
+    if (job.options.ignoreResult) F.unit else Results.record(store, record).void
+}
+
+object Worker {
+
+  /** A job that will never parse is parked; anything else may be tried again. */
+  val handling: Handling =
+    Handling.default.copy(onError = {
+      case _: JobFailure => Settlement.DeadLetter
+      case _ => Settlement.Retry
+    })
+
+  /** A worker that leaves redelivery to the broker it consumes from. */
+  def apply[F[_]: Temporal](
+    consumer: Consumer[F, Array[Byte]],
+    registry: Registry[F],
+    store: Cache[F, JobId, JobRecord],
+    settings: WorkerSettings = WorkerSettings.default,
+  ): Worker[F] =
+    new Worker(consumer, registry, store, settings, None, Entropy.const[F](0.5d))
+
+  /** A worker that offers a failed job again itself, on its own budget. */
+  def retrying[F[_]: Temporal](
+    consumer: Consumer[F, Array[Byte]],
+    producer: Producer[F, Array[Byte]],
+    registry: Registry[F],
+    store: Cache[F, JobId, JobRecord],
+    settings: WorkerSettings = WorkerSettings.default,
+  ): Worker[F] =
+    retrying(consumer, producer, registry, store, settings, Entropy.const[F](0.5d))
+
+  /** The same, with a stated source for the jitter its backoff mixes in. */
+  def retrying[F[_]: Temporal](
+    consumer: Consumer[F, Array[Byte]],
+    producer: Producer[F, Array[Byte]],
+    registry: Registry[F],
+    store: Cache[F, JobId, JobRecord],
+    settings: WorkerSettings,
+    entropy: Entropy[F],
+  ): Worker[F] =
+    new Worker(consumer, registry, store, settings, Some(producer), entropy)
+
+  /** The same worker, taking jobs no faster than the stated rate. */
+  def paced[F[_]: Temporal](
+    consumer: Consumer[F, Array[Byte]],
+    perSecond: Double,
+    burst: Int,
+  ): F[Consumer[F, Array[Byte]]] =
+    RateLimit.tokenBucket(consumer, perSecond, burst)
 }
