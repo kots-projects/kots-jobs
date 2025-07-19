@@ -15,6 +15,10 @@ object Dependencies {
   val cacheMem = "kots.cache" %% "kots-cache-mem" % siblingVersion
   val cacheRedis = "kots.cache" %% "kots-cache-redis" % siblingVersion
   val messagingAmqp = "kots.messaging" %% "kots-messaging-amqp" % siblingVersion
+
+  val prometheusCore = "io.prometheus" % "prometheus-metrics-core" % "1.9.0"
+  val prometheusHttpServer =
+    "io.prometheus" % "prometheus-metrics-exporter-httpserver" % "1.9.0"
   val oauth2Jose = "kots.oauth2" %% "oauth2-jose" % siblingVersion
 
   val scala213 = "2.13.18"
