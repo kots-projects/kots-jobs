@@ -25,6 +25,47 @@ object JobCodecs {
         split(text, 2).map(parts => Stamp(parts.head, parts(1)))
     }
 
+  val chordId: Codec[ChordId] =
+    new Codec[ChordId] {
+      def encode(value: ChordId): String = value.value
+      def decode(text: String): Either[CodecError, ChordId] =
+        if (text.isEmpty) Left(CodecError("an empty barrier identity")) else Right(ChordId(text))
+    }
+
+  val chordState: Codec[ChordState] =
+    new Codec[ChordState] {
+
+      def encode(value: ChordState): String =
+        (value.expected.toString +: value.produced.toList.sortBy(_._1).map { case (index, bytes) =>
+          s"$index=${encoder.encodeToString(bytes)}"
+        }).mkString("|")
+
+      def decode(text: String): Either[CodecError, ChordState] =
+        text.split("\\|", -1).toList match {
+          case expected :: parts =>
+            for {
+              size <- expected.toIntOption.toRight(CodecError("not a group size"))
+              produced <- parts.filter(_.nonEmpty).foldRight[Either[CodecError, List[(Int, Array[Byte])]]](Right(Nil)) {
+                (part, acc) =>
+                  for {
+                    rest <- acc
+                    split <- part.split("=", 2).toList match {
+                      case index :: encoded :: Nil =>
+                        for {
+                          at <- index.toIntOption.toRight(CodecError("not a member index"))
+                          bytes <- bytesOf(encoded).flatMap(
+                            _.toRight(CodecError("a member produced nothing"))
+                          )
+                        } yield (at, bytes)
+                      case _ => Left(CodecError("not a member"))
+                    }
+                  } yield split :: rest
+              }
+            } yield ChordState(size, produced.toMap)
+          case _ => Left(CodecError("not a barrier"))
+        }
+    }
+
   val revocation: Codec[Revocation] =
     new Codec[Revocation] {
       def encode(value: Revocation): String = value.terminate.toString

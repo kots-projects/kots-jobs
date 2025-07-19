@@ -31,6 +31,17 @@ class BoundJobsSuite extends JobsContract {
   def pair: Resource[IO, (Broker[IO, Array[Byte]], Cache[IO, JobId, JobRecord])] =
     BoundJobs.create[IO](amqp, redisUri, namespace, resultsFor = None)
 
+  override def barrier: IO[Cache[IO, ChordId, ChordState]] =
+    IO {
+      RedisCache.of[IO, ChordId, ChordState](
+        redis._1,
+        JobCodecs.chordId,
+        JobCodecs.chordState,
+        s"$namespace-barrier",
+        None,
+      )
+    }
+
   override def revocations: IO[Revocations[IO]] =
     IO {
       Revocations(

@@ -1,5 +1,6 @@
 package kots.jobs
 
+import cats.syntax.all._
 import kots.messaging.{Codec, CodecError}
 
 import java.nio.charset.StandardCharsets.UTF_8
@@ -20,4 +21,32 @@ object Wire {
           case _ => Left(CodecError("not a failure"))
         }
     }
+
+  /** Many results as one value, which is what a group hands its callback. */
+  def listOf[A](codec: Codec[A]): Codec[List[A]] =
+    new Codec[List[A]] {
+      private val encoder = java.util.Base64.getEncoder
+      private val decoder = java.util.Base64.getDecoder
+
+      def encode(value: List[A]): Array[Byte] =
+        value.map(one => encoder.encodeToString(codec.encode(one))).mkString(";").getBytes(UTF_8)
+
+      def decode(bytes: Array[Byte]): Either[CodecError, List[A]] = {
+        val text = new String(bytes, UTF_8)
+        if (text.isEmpty) Right(Nil)
+        else
+          text
+            .split(";", -1)
+            .toList
+            .traverse(part =>
+              Either
+                .catchOnly[IllegalArgumentException](decoder.decode(part))
+                .leftMap(_ => CodecError("a result is not readable"))
+                .flatMap(codec.decode)
+            )
+      }
+    }
+
+  /** Bytes as they stand, for a group whose members are not read here. */
+  val bytes: Codec[Array[Byte]] = Codec.bytes
 }

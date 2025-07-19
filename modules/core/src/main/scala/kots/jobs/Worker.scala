@@ -17,6 +17,7 @@ final class Worker[F[_]] private (
   entropy: Entropy[F],
   revocations: Option[Revocations[F]],
   val state: Option[WorkerState[F]],
+  barrier: Option[Cache[F, ChordId, ChordState]],
 )(implicit F: Temporal[F]) {
 
   private val handling: Handling =
@@ -172,7 +173,34 @@ final class Worker[F[_]] private (
       val watching = job.onSuccess.map(step =>
         JobEnvelope(step.id, step.task, step.argsGiven(produced), job.options, 1, None, job.stamps, step.contentType)
       )
-      (next ++ watching.toList).traverse_(envelope => producer.send(envelope.message))
+      (next ++ watching.toList).traverse_(envelope => producer.send(envelope.message)) *>
+        counted(job, produced, producer)
+    }
+
+  /** Counts one member into its group, and fires the callback if it is last. */
+  private def counted(
+    job: JobEnvelope,
+    produced: Array[Byte],
+    producer: Producer[F, Array[Byte]],
+  ): F[Unit] =
+    (job.chord, barrier) match {
+      case (Some(chord), Some(store)) =>
+        Barrier.arrive(store, chord, produced).flatMap {
+          case None => F.unit
+          case Some(all) =>
+            val envelope = JobEnvelope(
+              chord.callback.id,
+              chord.callback.task,
+              chord.callback.args.getOrElse(Wire.listOf(Wire.bytes).encode(all)),
+              job.options,
+              1,
+              None,
+              job.stamps,
+              chord.callback.contentType,
+            )
+            producer.send(envelope.message) *> Barrier.forget(store, chord.id)
+        }
+      case _ => F.unit
     }
 
   /** Tells the rest of a composition that it will not be run. */
@@ -232,7 +260,7 @@ object Worker {
     store: Cache[F, JobId, JobRecord],
     settings: WorkerSettings = WorkerSettings.default,
   ): Worker[F] =
-    new Worker(consumer, registry, store, settings, None, Entropy.const[F](0.5d), None, None)
+    new Worker(consumer, registry, store, settings, None, Entropy.const[F](0.5d), None, None, None)
 
   /** A worker that offers a failed job again itself, on its own budget. */
   def retrying[F[_]: Temporal](
@@ -253,7 +281,7 @@ object Worker {
     settings: WorkerSettings,
     entropy: Entropy[F],
   ): Worker[F] =
-    new Worker(consumer, registry, store, settings, Some(producer), entropy, None, None)
+    new Worker(consumer, registry, store, settings, Some(producer), entropy, None, None, None)
 
   /** A worker that can say what it is doing and be told to stop a job. */
   def overseen[F[_]: Temporal](
@@ -273,6 +301,7 @@ object Worker {
         Entropy.const[F](0.5d),
         Some(revocations),
         Some(state),
+        None,
       )
     )
 
@@ -283,4 +312,25 @@ object Worker {
     burst: Int,
   ): F[Consumer[F, Array[Byte]]] =
     RateLimit.tokenBucket(consumer, perSecond, burst)
+
+  /** A worker that also counts groups in, so a chord can fire its callback. */
+  def joining[F[_]: Temporal](
+    consumer: Consumer[F, Array[Byte]],
+    producer: Producer[F, Array[Byte]],
+    registry: Registry[F],
+    store: Cache[F, JobId, JobRecord],
+    barrier: Cache[F, ChordId, ChordState],
+    settings: WorkerSettings = WorkerSettings.default,
+  ): Worker[F] =
+    new Worker(
+      consumer,
+      registry,
+      store,
+      settings,
+      Some(producer),
+      Entropy.const[F](0.5d),
+      None,
+      None,
+      Some(barrier),
+    )
 }
