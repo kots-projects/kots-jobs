@@ -18,3 +18,16 @@ services:
       interval: 2s
       timeout: 2s
       retries: 15
+  prometheus:
+    image: docker.io/prom/prometheus:v3.5.0
+    network_mode: host
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--web.listen-address=127.0.0.1:9092"
+    volumes:
+      - ./scripts/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:9092/-/ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
