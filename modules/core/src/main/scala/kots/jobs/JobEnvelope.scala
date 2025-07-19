@@ -14,6 +14,9 @@ final case class JobEnvelope(
   expiresAt: Option[FiniteDuration] = None,
   stamps: Set[Stamp] = Set.empty,
   contentType: ContentType = ContentType.default,
+  continuation: List[Step] = Nil,
+  onSuccess: Option[Step] = None,
+  onError: Option[Step] = None,
 ) {
 
   /** The same job, labelled so a whole branch can be revoked at once. */
@@ -31,6 +34,10 @@ final case class JobEnvelope(
       ) ++
         expiresAt.map(at => JobEnvelope.expiresAtHeader -> at.toMillis.toString) ++
         Map(JobEnvelope.contentTypeHeader -> contentType.value) ++
+        (if (continuation.isEmpty) Map.empty
+         else Map(JobEnvelope.continuationHeader -> Continuation.write(continuation))) ++
+        onSuccess.map(s => JobEnvelope.onSuccessHeader -> Continuation.write(List(s))) ++
+        onError.map(s => JobEnvelope.onErrorHeader -> Continuation.write(List(s))) ++
         stamps.map(s => s"${JobEnvelope.stampPrefix}${s.name}" -> s.value) ++
         JobOptions.headers(options),
       None,
@@ -54,6 +61,9 @@ object JobEnvelope {
   val expiresAtHeader: String = "job-expires-at-ms"
   val stampPrefix: String = "job-stamp-"
   val contentTypeHeader: String = "job-content-type"
+  val continuationHeader: String = "job-continuation"
+  val onSuccessHeader: String = "job-on-success"
+  val onErrorHeader: String = "job-on-error"
 
   /** Reads a received message as a job; an absent field is a parse failure. */
   def read(envelope: Envelope[Array[Byte]]): Either[JobFailure, JobEnvelope] =
@@ -74,6 +84,9 @@ object JobEnvelope {
             Stamp(name.drop(stampPrefix.length), value)
         }.toSet,
         headers.get(contentTypeHeader).map(ContentType(_)).getOrElse(ContentType.default),
+        headers.get(continuationHeader).fold(List.empty[Step])(Continuation.read),
+        headers.get(onSuccessHeader).flatMap(Continuation.read(_).headOption),
+        headers.get(onErrorHeader).flatMap(Continuation.read(_).headOption),
       )
     }
 
