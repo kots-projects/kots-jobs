@@ -1,0 +1,5 @@
+= kots-jobs
+
+Distributed task queue on Cats and Cats Effect, cross-built for Scala 2.13 and 3. Tasks are typed, the composition travels with the job, and the transport, the result store and the signing come from sibling libraries.
+
+License: LGPL-3.0-or-later
