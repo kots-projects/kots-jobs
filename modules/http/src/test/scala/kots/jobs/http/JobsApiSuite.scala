@@ -1,0 +1,267 @@
+package kots.jobs.http
+
+import cats.effect.IO
+import cats.syntax.all._
+import kots.cache.mem.MemCache
+import kots.jobs._
+import kots.jobs.mem.MemJobs
+import kots.messaging.{Codec, Destination}
+import kots.oauth2.core.{Audience, ClientId, Issuer, JwtId, KeyId, Scopes, Subject}
+import kots.oauth2.jose.{Alg, Jwk, Jwks, Jwt, JwtClaims, SigningKey}
+import munit.CatsEffectSuite
+import org.http4s._
+import org.http4s.headers.Authorization
+import org.http4s.implicits._
+
+import java.security.interfaces.RSAPublicKey
+import java.security.{KeyPair, KeyPairGenerator}
+import java.time.Instant
+import java.util.Base64
+
+/** What the surface answers, and what it refuses. */
+class JobsApiSuite extends CatsEffectSuite {
+
+  private val echo: Task[IO, String, String] =
+    Task.of(TaskName("echo"), Codec.utf8, Codec.utf8)(IO.pure)
+
+  private val registry = Registry.empty[IO].register(echo)
+  private val destination = Destination("api")
+
+  private lazy val pair: KeyPair = {
+    val generator = KeyPairGenerator.getInstance("RSA")
+    generator.initialize(2048)
+    generator.generateKeyPair()
+  }
+
+  private def named(raw: String): KeyId =
+    KeyId.from(raw).getOrElse(fail("a key identity this library will not read"))
+
+  private lazy val kid = named("api-1")
+
+  private lazy val keys: Jwks = {
+    val encoder = Base64.getUrlEncoder.withoutPadding
+    val rsa = pair.getPublic.asInstanceOf[RSAPublicKey]
+    def unsigned(value: BigInt): String = {
+      val bytes = value.toByteArray
+      encoder.encodeToString(if (bytes.head == 0) bytes.tail else bytes)
+    }
+    Jwk
+      .rsa(kid, Alg.RS256, unsigned(BigInt(rsa.getModulus)), unsigned(BigInt(rsa.getPublicExponent)))
+      .map(key => Jwks(List(key)))
+      .getOrElse(fail("the public key is not one this library reads"))
+  }
+
+  private def token(scopes: List[String]): String = {
+    val now = Instant.now()
+    val claims = JwtClaims(
+      issuer = Issuer.from("https://issuer.invalid").getOrElse(fail("issuer")),
+      subject = Subject.from("operator").getOrElse(fail("subject")),
+      audience = List(Audience.from("kots-jobs").getOrElse(fail("audience"))),
+      clientId = ClientId.from("console").getOrElse(fail("client")),
+      scopes = Scopes.from(scopes).getOrElse(fail("scopes")),
+      issuedAt = now.minusSeconds(5),
+      expiresAt = now.plusSeconds(300),
+      tokenId = JwtId.from("t-1").getOrElse(fail("token id")),
+    )
+    Jwt
+      .issue(SigningKey(kid, Alg.RS256, pair.getPrivate), claims)
+      .getOrElse(fail("the token would not issue"))
+  }
+
+  private def bearer(scopes: List[String]): Header.ToRaw =
+    Authorization(Credentials.Token(AuthScheme.Bearer, token(scopes)))
+
+  private final case class Rig(api: JobsApi[IO], audit: Audit[IO], client: Client[IO])
+
+  private def rig: IO[Rig] =
+    MemJobs.create[IO].flatMap { case (broker, store) =>
+      broker.producer(destination).allocated.flatMap { case (producer, _) =>
+        for {
+          ids <- JobIds.counting[IO]("api")
+          audit <- Audit.create[IO]
+          presences <- MemCache.of[IO, String, Presence]
+          byId <- MemCache.of[IO, JobId, Revocation]
+          byStamp <- MemCache.of[IO, Stamp, Revocation]
+          roster = Roster(presences)
+          now <- IO.realTimeInstant
+          _ <- roster.announce(Presence("alpha", Destination("alpha-control"), now))
+          client = Client(producer, destination, ids, store)
+          api = JobsApi(
+            client,
+            registry,
+            store,
+            roster,
+            Revocations(byId, byStamp),
+            Guard(keys, audit),
+            List("alpha"),
+          )
+        } yield Rig(api, audit, client)
+      }
+    }
+
+  private def run(api: JobsApi[IO], request: Request[IO]): IO[(Status, String)] =
+    api.routes.orNotFound.run(request).flatMap(response =>
+      response.as[String].map(response.status -> _)
+    )
+
+  test("a read with the right scope answers") {
+    rig.flatMap { r =>
+      run(r.api, Request[IO](Method.GET, uri"/tasks").putHeaders(bearer(List("jobs:read"))))
+        .map { case (status, body) =>
+          assertEquals(status, Status.Ok)
+          assertEquals(body, """["echo"]""")
+        }
+    }
+  }
+
+  test("a read with no token is refused and the refusal carries no state") {
+    rig.flatMap { r =>
+      for {
+        out <- run(r.api, Request[IO](Method.GET, uri"/tasks"))
+        recorded <- r.audit.denials
+      } yield {
+        assertEquals(out._1, Status.Unauthorized)
+        assertEquals(out._2, "", "a refusal carried a body")
+        assertEquals(recorded.map(_.reason), List("no bearer token"))
+      }
+    }
+  }
+
+  test("a token another key signed is refused") {
+    rig.flatMap { r =>
+      val other = {
+        val generator = KeyPairGenerator.getInstance("RSA")
+        generator.initialize(2048)
+        generator.generateKeyPair()
+      }
+      val now = Instant.now()
+      val claims = JwtClaims(
+        issuer = Issuer.from("https://issuer.invalid").getOrElse(fail("issuer")),
+        subject = Subject.from("operator").getOrElse(fail("subject")),
+        audience = List(Audience.from("kots-jobs").getOrElse(fail("audience"))),
+        clientId = ClientId.from("console").getOrElse(fail("client")),
+        scopes = Scopes.from(List("jobs:read")).getOrElse(fail("scopes")),
+        issuedAt = now.minusSeconds(5),
+        expiresAt = now.plusSeconds(300),
+        tokenId = JwtId.from("t-2").getOrElse(fail("token id")),
+      )
+      val forged = Jwt
+        .issue(SigningKey(kid, Alg.RS256, other.getPrivate), claims)
+        .getOrElse(fail("the token would not issue"))
+      for {
+        out <- run(
+          r.api,
+          Request[IO](Method.GET, uri"/tasks")
+            .putHeaders(Authorization(Credentials.Token(AuthScheme.Bearer, forged))),
+        )
+        recorded <- r.audit.denials
+      } yield {
+        assertEquals(out._1, Status.Unauthorized)
+        assert(recorded.exists(_.reason.startsWith("the token does not verify")))
+      }
+    }
+  }
+
+  test("a token without the scope is refused and the audit names the scope") {
+    rig.flatMap { r =>
+      for {
+        out <- run(
+          r.api,
+          Request[IO](Method.POST, uri"/jobs/echo")
+            .putHeaders(bearer(List("jobs:read")))
+            .withEntity("one"),
+        )
+        recorded <- r.audit.denials
+      } yield {
+        assertEquals(out._1, Status.Forbidden)
+        assertEquals(out._2, "")
+        assertEquals(recorded.flatMap(_.missing), List(Scope.write))
+        assert(recorded.exists(_.reason.contains("jobs:write")))
+      }
+    }
+  }
+
+  test("a write with the right scope publishes a job the reader can find") {
+    rig.flatMap { r =>
+      for {
+        submitted <- run(
+          r.api,
+          Request[IO](Method.POST, uri"/jobs/echo")
+            .putHeaders(bearer(List("jobs:write")))
+            .withEntity("one"),
+        )
+        id = submitted._2.split("\"").toList.lift(3).getOrElse("")
+        read <- run(
+          r.api,
+          Request[IO](Method.GET, Uri.unsafeFromString(s"/jobs/$id"))
+            .putHeaders(bearer(List("jobs:read"))),
+        )
+      } yield {
+        assertEquals(submitted._1, Status.Ok)
+        assert(id.nonEmpty, s"no identity came back: ${submitted._2}")
+        assertEquals(read._1, Status.Ok)
+        assert(read._2.contains("\"state\":\"pending\""), read._2)
+      }
+    }
+  }
+
+  test("a job nobody submitted is not found rather than invented") {
+    rig.flatMap { r =>
+      run(
+        r.api,
+        Request[IO](Method.GET, uri"/jobs/never").putHeaders(bearer(List("jobs:read"))),
+      ).map(out => assertEquals(out._1, Status.NotFound))
+    }
+  }
+
+  test("the workers a reader sees are the ones present") {
+    rig.flatMap { r =>
+      run(r.api, Request[IO](Method.GET, uri"/workers").putHeaders(bearer(List("jobs:read"))))
+        .map { case (status, body) =>
+          assertEquals(status, Status.Ok)
+          assert(body.contains("\"worker\":\"alpha\""), body)
+        }
+    }
+  }
+
+  test("revoking needs the write scope and records the revocation") {
+    rig.flatMap { r =>
+      for {
+        refused <- run(
+          r.api,
+          Request[IO](Method.POST, uri"/jobs/j-1/revoke").putHeaders(bearer(List("jobs:read"))),
+        )
+        allowed <- run(
+          r.api,
+          Request[IO](Method.POST, uri"/jobs/j-1/revoke").putHeaders(bearer(List("jobs:write"))),
+        )
+      } yield {
+        assertEquals(refused._1, Status.Forbidden)
+        assertEquals(allowed._1, Status.Ok)
+        assert(allowed._2.contains("j-1"), allowed._2)
+      }
+    }
+  }
+
+  test("an operator command needs the admin scope, which a writer does not have") {
+    rig.flatMap { r =>
+      for {
+        refused <- run(
+          r.api,
+          Request[IO](Method.POST, uri"/workers/alpha/rate-limit/echo?perSecond=4")
+            .putHeaders(bearer(List("jobs:write"))),
+        )
+        allowed <- run(
+          r.api,
+          Request[IO](Method.POST, uri"/workers/alpha/rate-limit/echo?perSecond=4")
+            .putHeaders(bearer(List("jobs:admin"))),
+        )
+        recorded <- r.audit.denials
+      } yield {
+        assertEquals(refused._1, Status.Forbidden)
+        assertEquals(allowed._1, Status.Ok)
+        assertEquals(recorded.flatMap(_.missing), List(Scope.admin))
+      }
+    }
+  }
+}
