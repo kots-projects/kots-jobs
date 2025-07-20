@@ -24,6 +24,13 @@ object TaskProtocolV2 {
     try Some(java.time.OffsetDateTime.parse(moment).toInstant.toEpochMilli.millis)
     catch { case _: RuntimeException => None }
 
+  /** The group callback this format names is not carried either way: the
+    * independent implementation does not implement it, and the two count
+    * their barriers in different places. A foreign message that names one is
+    * read, and the naming is carried into the headers so nothing treats it
+    * as an ordinary job by accident. */
+  private[protocol] val chordIsNotCarried: String = "chord"
+
   /** Writes a job as a message the reference implementation would execute.
     * A job whose arguments are already a json array crosses as that list of
     * positional arguments; anything else crosses as a list of one. */
@@ -112,6 +119,7 @@ object TaskProtocolV2 {
       embed = parts.lift(2).flatMap(_.asObject)
       held = JobId(id)
       chain = Embedded.steps(embed.flatMap(_("chain")), held, reversed = true)
+      grouped = embed.flatMap(_("chord")).filterNot(_.isNull).map(_.noSpaces)
       callbacks = Embedded.steps(embed.flatMap(_("callbacks")), held, reversed = false)
       errbacks = Embedded.steps(embed.flatMap(_("errbacks")), held, reversed = false)
       retries = headers.get("retries").flatMap(_.toIntOption).getOrElse(0)
@@ -143,7 +151,8 @@ object TaskProtocolV2 {
       chain,
       callbacks,
       errbacks,
-      headers.filterNot { case (name, value) => TaskProtocolV2.known(name) || value == "null" },
+      headers.filterNot { case (name, value) => TaskProtocolV2.known(name) || value == "null" } ++
+        grouped.map("chord" -> _),
       keywords,
     )
   }

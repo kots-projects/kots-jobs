@@ -92,4 +92,41 @@ class EmbeddedCompatSuite extends FunSuite {
       "a chain the peer sent should arrive as a continuation, not be dropped",
     )
   }
+
+  test("a group callback neither side carries is visible, not silently ignored") {
+    val next = Map[String, Object](
+      "task" -> "proj.compat.total",
+      "args" -> java.util.List.of[Object](),
+      "kwargs" -> java.util.Map.of[String, Object](),
+      "options" -> java.util.Map.of[String, Object](),
+    ).asJava
+    val peerTask = new PeerTask(
+      "g-1",
+      "proj.compat.add",
+      java.util.List.of[Object](Integer.valueOf(1)),
+      java.util.Map.of[String, Object](),
+    )
+    val body = new TaskBody(
+      peerTask.args(),
+      peerTask.kwargs(),
+      java.util.Map.of[String, Object](TaskBody.CHORD, next),
+    )
+    val read = TaskProtocolV2
+      .read(Peer.asEnvelope(protocol.message(peerTask, body, "compat")))
+      .getOrElse(fail("a message naming a group callback was not read"))
+    assert(
+      read.headers.contains("chord"),
+      "a group callback should be visible in the headers, not dropped in silence",
+    )
+    assertEquals(read.chord, None, "this project does not honour a foreign group barrier")
+  }
+
+  test("this project writes no group callback, because nothing reads one") {
+    val job = JobEnvelope(JobId("g-2"), task, """[1]""".getBytes(UTF_8))
+    val json = io.circe.parser
+      .parse(new String(TaskProtocolV2.write(job, "kots").payload, UTF_8))
+      .getOrElse(fail("the body is not json"))
+    val embedded = json.asArray.flatMap(_.lift(2)).flatMap(_.asObject).getOrElse(fail("no embed"))
+    assert(embedded("chord").exists(_.isNull), "a group callback was written that nothing reads")
+  }
 }
