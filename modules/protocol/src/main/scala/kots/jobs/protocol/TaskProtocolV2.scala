@@ -31,6 +31,10 @@ object TaskProtocolV2 {
     * as an ordinary job by accident. */
   private[protocol] val chordIsNotCarried: String = "chord"
 
+  /** A header with no value is left out rather than written as the word
+    * null. A transport carries header values as text, so a null written
+    * through one arrives as four characters that a reader then tries to
+    * parse as whatever that header holds. */
   /** Writes a job as a message the reference implementation would execute.
     * A job whose arguments are already a json array crosses as that list of
     * positional arguments; anything else crosses as a list of one. */
@@ -43,10 +47,7 @@ object TaskProtocolV2 {
       "retries" -> Json.fromInt(job.attempt - 1),
       "origin" -> text(origin),
       "ignore_result" -> Json.fromBoolean(job.options.ignoreResult),
-      "timelimit" -> Json.arr(
-        job.options.hardTimeLimit.fold(Json.Null)(limit => Json.fromLong(limit.toSeconds)),
-        job.options.softTimeLimit.fold(Json.Null)(limit => Json.fromLong(limit.toSeconds)),
-      ),
+      "timelimit" -> timelimit(job),
       "eta" -> Json.Null,
       "expires" -> job.expiresAt.fold(Json.Null)(at => text(moment(at))),
       "group" -> Json.Null,
@@ -74,8 +75,9 @@ object TaskProtocolV2 {
 
     Message(
       body.noSpaces.getBytes(UTF_8),
-      headers.map { case (name, value) =>
-        name -> (if (value.isString) value.asString.getOrElse("") else value.noSpaces)
+      headers.collect {
+        case (name, value) if !value.isNull =>
+          name -> (if (value.isString) value.asString.getOrElse("") else value.noSpaces)
       }.toMap,
       None,
       MessageProperties.default
@@ -86,6 +88,19 @@ object TaskProtocolV2 {
         .withPriority(0),
     )
   }
+
+  /** The two limits, as the format holds them: the hard one first. Where
+    * neither is set the header is not written at all, because a transport
+    * that carries headers as text cannot express the pair of nothings the
+    * format would otherwise want, and a reader on the other side then
+    * refuses the message rather than the header (JOB-83). */
+  private def timelimit(job: JobEnvelope): Json =
+    if (job.options.hardTimeLimit.isEmpty && job.options.softTimeLimit.isEmpty) Json.Null
+    else
+      Json.arr(
+        job.options.hardTimeLimit.fold(Json.Null)(limit => Json.fromLong(limit.toSeconds)),
+        job.options.softTimeLimit.fold(Json.Null)(limit => Json.fromLong(limit.toSeconds)),
+      )
 
   /** The positional arguments this job crosses with. */
   private def positional(job: JobEnvelope): Json = {
