@@ -185,6 +185,7 @@ final class Client[F[_]] private (
           Nil,
           Nil,
           Map.empty,
+          None,
           barrier.map { case (chordId, callback, body) =>
             ChordRef(chordId, index, group.size, callback, body)
           },
