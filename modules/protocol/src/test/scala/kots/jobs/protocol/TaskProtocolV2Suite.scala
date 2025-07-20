@@ -64,12 +64,40 @@ class TaskProtocolV2Suite extends FunSuite {
     assertEquals(message.properties.correlationId, Some("j-1"))
   }
 
-  test("a job written this way reads back as the same job") {
-    val read = TaskProtocolV2.read(received(job))
+  test("a job whose arguments are a list round-trips as that list") {
+    val listed = job.copy(args = """[2,3]""".getBytes(UTF_8))
+    val read = TaskProtocolV2.read(received(listed))
     assertEquals(read.map(_.id), Right(JobId("j-1")))
     assertEquals(read.map(_.task), Right(TaskName("proj.tasks.add")))
-    assertEquals(read.map(j => new String(j.args, UTF_8)), Right("one"))
+    assertEquals(read.map(j => new String(j.args, UTF_8)), Right("""[2,3]"""))
     assertEquals(read.map(_.attempt), Right(1))
+  }
+
+  test("a job whose arguments are not a list crosses as a list of one") {
+    val read = TaskProtocolV2.read(received(job))
+    assertEquals(
+      read.map(j => new String(j.args, UTF_8)),
+      Right("""["one"]"""),
+      "the foreign format carries a positional list, so a single argument becomes a list of one",
+    )
+  }
+
+  test("keyword arguments round-trip and an empty mapping is absent") {
+    val keyed = job.copy(keywords = Some("""{"debug":true}"""))
+    assertEquals(
+      TaskProtocolV2.read(received(keyed)).map(_.keywords),
+      Right(Some("""{"debug":true}""")),
+    )
+    assertEquals(TaskProtocolV2.read(received(job)).map(_.keywords), Right(None))
+  }
+
+  test("the properties a foreign consumer reads are all set") {
+    val properties = TaskProtocolV2.write(job, "worker").properties
+    assertEquals(properties.contentType, Some("application/json"))
+    assertEquals(properties.correlationId, Some("j-1"))
+    assertEquals(properties.replyTo.map(_.name), Some("j-1"))
+    assertEquals(properties.priority, Some(0))
+    assertEquals(properties.persistent, true)
   }
 
   test("an attempt is the reference's retry count plus one") {
