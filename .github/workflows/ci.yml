@@ -4,47 +4,26 @@ on:
   push:
   pull_request:
 
+env:
+  REGISTRY_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: kots-jobs
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ github.repository_owner }}/kots-cache
-          path: kots-cache
-          token: ${{ secrets.SIBLINGS_TOKEN }}
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ github.repository_owner }}/kots-messaging
-          path: kots-messaging
-          token: ${{ secrets.SIBLINGS_TOKEN }}
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ github.repository_owner }}/kots-oauth2
-          path: kots-oauth2
-          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 21
           cache: sbt
       - uses: sbt/setup-sbt@v1
-      - name: publish the siblings
-        working-directory: kots-jobs
-        run: ./scripts/publish-siblings.sh
       - name: bring the stack up
-        working-directory: kots-jobs
         run: docker compose up -d --wait
       - name: test
-        working-directory: kots-jobs
         run: sbt -batch +test
       - name: coverage
-        working-directory: kots-jobs
         run: sbt -batch coverage test coverageReport
       - name: take the stack down
         if: always()
-        working-directory: kots-jobs
         run: docker compose down

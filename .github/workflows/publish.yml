@@ -1,0 +1,35 @@
+name: publish
+
+on:
+  push:
+    branches: [master]
+    tags: [v*]
+
+env:
+  REGISTRY_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: sbt
+      - uses: sbt/setup-sbt@v1
+      - name: Publish
+        env:
+          REGISTRY_TOKEN: ${{ secrets.PACKAGES_TOKEN || secrets.GITHUB_TOKEN }}
+          RELEASE: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          if [ -n "$RELEASE" ]; then
+            sbt -batch coverageOff "set every version := \"${RELEASE#v}\"" +publish
+          else
+            sbt -batch coverageOff +publish
+          fi
