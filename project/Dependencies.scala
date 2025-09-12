@@ -34,7 +34,7 @@ object Dependencies {
   val prometheusCore = "io.prometheus" % "prometheus-metrics-core" % "1.9.0"
   val prometheusHttpServer =
     "io.prometheus" % "prometheus-metrics-exporter-httpserver" % "1.9.0"
-  val oauth2Jose = "kots.oauth2" %% "oauth2-jose" % siblingVersion
+  val oauth2Jose = "kots.oauth2" %% "kots-oauth2-jose" % siblingVersion
 
   val scala213 = "2.13.18"
   val scala3 = "3.3.8"
