@@ -7,7 +7,7 @@ object Dependencies {
   val munitCatsEffect = "org.typelevel" %% "munit-cats-effect" % "2.1.0" % Test
   val catsEffectTestkit = "org.typelevel" %% "cats-effect-testkit" % "3.7.1" % Test
 
-  val siblingVersion = "0.1.0-SNAPSHOT"
+  val siblingVersion = "0.1.1"
 
   val messagingCore = "io.github.kots-projects.messaging" %% "kots-messaging-core" % siblingVersion
   val messagingMem = "io.github.kots-projects.messaging" %% "kots-messaging-mem" % siblingVersion
