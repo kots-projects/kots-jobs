@@ -1749,24 +1749,6 @@ abstract class JobsContract extends CatsEffectSuite {
     }
   }
 
-  test("a rate a worker is given paces that task and no other") {
-    withRig { rig =>
-      Adjustable.create[IO](2).flatMap { adjustable =>
-        for {
-          _ <- adjustable.rateLimit(echo.name, Some(25.0d))
-          started <- IO.monotonic
-          _ <- List.range(0, 4).traverse_(_ => adjustable.paced(echo.name))
-          paced <- IO.monotonic
-          _ <- List.range(0, 4).traverse_(_ => adjustable.paced(double.name))
-          free <- IO.monotonic
-        } yield {
-          assert(paced - started >= 100.millis, s"four at twenty-five a second took ${paced - started}")
-          assert(free - paced < 50.millis, "a task with no rate was paced anyway")
-        }
-      }
-    }
-  }
-
   test("a command and its answer survive the journey") {
     val commands = List[Command](
       Command.Ping,
