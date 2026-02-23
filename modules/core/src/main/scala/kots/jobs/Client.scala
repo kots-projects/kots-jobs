@@ -94,7 +94,7 @@ final class Client[F[_]] private (
         JobFailure.Unroutable(head.name, route.destination.name),
       )
       sealed_ <- signer.seal(envelope)
-      _ <- Results.record(store, JobRecord.pending(first, head.name)).void
+      _ <- if (head.options.ignoreResult) F.unit else Results.record(store, JobRecord.pending(first, head.name)).void
       _ <- producer.send(routed(sealed_.message, route))
       _ <- sent(first, head.name)
     } yield new JobResult(last, chain.resultCodec, store)
@@ -197,7 +197,7 @@ final class Client[F[_]] private (
             JobFailure.Unroutable(member.name, route.destination.name),
           )
           sealed_ <- signer.seal(envelope)
-          _ <- Results.record(store, JobRecord.pending(id, member.name)).void
+          _ <- if (member.options.ignoreResult) F.unit else Results.record(store, JobRecord.pending(id, member.name)).void
           _ <- producer.send(routed(sealed_.message, route))
           _ <- sent(id, member.name)
         } yield ()
