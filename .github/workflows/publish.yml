@@ -38,7 +38,7 @@ jobs:
             if [ -z "$(printf '%s\n' "$versions" | grep -v -- '-SNAPSHOT$')" ]; then
               gh api -X DELETE "/orgs/$org/packages/maven/$pkg"
             else
-              printf '%s\n' "$versions" | grep -- '-SNAPSHOT$' | while read -r id name; do
+              printf '%s\n' "$versions" | { grep -- '-SNAPSHOT$' || true; } | while read -r id name; do
                 gh api -X DELETE "/orgs/$org/packages/maven/$pkg/versions/$id"
               done
             fi
