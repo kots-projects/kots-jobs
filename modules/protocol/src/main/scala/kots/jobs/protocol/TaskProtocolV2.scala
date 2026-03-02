@@ -158,6 +158,7 @@ object TaskProtocolV2 {
         ignoreResult = headers.get("ignore_result").contains("true"),
         softTimeLimit = soft,
         hardTimeLimit = hard,
+        notBefore = headers.get("eta").filter(_.nonEmpty).filter(_ != "null").flatMap(read),
       ),
       retries + 1,
       headers.get("expires").filter(_.nonEmpty).filter(_ != "null").flatMap(read),

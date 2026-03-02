@@ -164,6 +164,26 @@ class TaskProtocolV2Suite extends FunSuite {
     )
   }
 
+  private def withHeader(name: String, value: String): Envelope[Array[Byte]] = {
+    val bare = TaskProtocolV2.write(job, "worker@host")
+    Envelope(MessageId("m"), bare.copy(headers = bare.headers.updated(name, value)), 1)
+  }
+
+  test("a foreign message with a future eta is held until then") {
+    val read = TaskProtocolV2.read(withHeader("eta", "2023-11-14T22:13:20+00:00"))
+    assertEquals(read.map(_.options.notBefore), Right(Some(1700000000000L.millis)))
+    assertEquals(read.map(_.early(1699999999000L.millis)), Right(true))
+    assertEquals(read.map(_.early(1700000000000L.millis)), Right(false))
+  }
+
+  test("an eta that is absent or null holds nothing back") {
+    assertEquals(TaskProtocolV2.read(received(job)).map(_.options.notBefore), Right(None))
+    assertEquals(
+      TaskProtocolV2.read(withHeader("eta", "null")).map(_.options.notBefore),
+      Right(None),
+    )
+  }
+
   test("a message with no identity is a parse failure naming the field") {
     val bare = TaskProtocolV2.write(job, "worker@host")
     val without = Envelope(MessageId("m"), bare.copy(headers = bare.headers - "id"), 1)
