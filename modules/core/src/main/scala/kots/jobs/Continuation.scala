@@ -22,17 +22,19 @@ object Continuation {
       encode(step.task.value),
       step.args.fold("")(encoder.encodeToString),
       encode(step.contentType.value),
+      step.keywords.fold("")(encode),
     ).mkString(":")
 
   private def step(text: String): Option[Step] =
     text.split(":", -1).toList match {
-      case id :: task :: args :: contentType :: Nil =>
+      case id :: task :: args :: contentType :: rest if rest.length <= 1 =>
         for {
           readId <- decode(id).filter(_.nonEmpty)
           readTask <- decode(task).filter(_.nonEmpty)
           readType <- decode(contentType).filter(_.nonEmpty)
           readArgs <- if (args.isEmpty) Some(None) else bytes(args).map(Some(_))
-        } yield Step(JobId(readId), TaskName(readTask), readArgs, ContentType(readType))
+          readKeywords <- rest.headOption.filter(_.nonEmpty).fold[Option[Option[String]]](Some(None))(decode(_).map(Some(_)))
+        } yield Step(JobId(readId), TaskName(readTask), readArgs, ContentType(readType), readKeywords)
       case _ => None
     }
 

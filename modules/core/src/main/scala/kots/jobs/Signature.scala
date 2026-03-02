@@ -8,6 +8,7 @@ final case class Step(
   task: TaskName,
   args: Option[Array[Byte]],
   contentType: ContentType,
+  keywords: Option[String] = None,
 ) {
 
   /** The arguments this step runs on, given what the step before produced. */

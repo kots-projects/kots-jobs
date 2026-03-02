@@ -284,12 +284,24 @@ final class Worker[F[_]] private (
               rest,
               job.onSuccess,
               job.onError,
+              Map.empty,
+              step.keywords,
             )
           )
         case Nil => Nil
       }
       val watching = job.onSuccess.map(step =>
-        JobEnvelope(step.id, step.task, step.argsGiven(produced), job.options, 1, None, job.stamps, step.contentType)
+        JobEnvelope(
+          step.id,
+          step.task,
+          step.argsGiven(produced),
+          job.options,
+          1,
+          None,
+          job.stamps,
+          step.contentType,
+          keywords = step.keywords,
+        )
       )
       (next ++ watching.toList).traverse_(envelope => producer.send(envelope.message)) *>
         counted(job, produced, producer)
@@ -338,6 +350,7 @@ final class Worker[F[_]] private (
             None,
             job.stamps,
             step.contentType,
+            keywords = step.keywords,
           )
           producer.send(envelope.message).void
         }

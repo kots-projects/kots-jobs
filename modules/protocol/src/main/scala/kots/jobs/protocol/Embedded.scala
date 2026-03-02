@@ -29,7 +29,10 @@ object Embedded {
         .flatMap(io.circe.parser.parse(_).toOption)
         .filter(_.isArray)
         .getOrElse(Json.arr()),
-      kwargsField -> Json.obj(),
+      kwargsField -> step.keywords
+        .flatMap(io.circe.parser.parse(_).toOption)
+        .filter(_.isObject)
+        .getOrElse(Json.obj()),
       optionsField -> Json.obj(idField -> Json.fromString(step.id.value)),
       immutableField -> Json.fromBoolean(step.args.isDefined),
       "subtask_type" -> Json.Null,
@@ -59,6 +62,7 @@ object Embedded {
         TaskName(name),
         args.map(_.noSpaces.getBytes(UTF_8)),
         TaskProtocolV2.contentType,
+        held(kwargsField).filter(_.isObject).map(_.noSpaces).filter(_ != "{}"),
       )
     }
 
