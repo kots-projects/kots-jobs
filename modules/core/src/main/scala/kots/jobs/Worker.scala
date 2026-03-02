@@ -102,33 +102,43 @@ final class Worker[F[_]] private (
 
   private def settle(delivery: Delivery[F, Array[Byte]]): F[Envelope[Array[Byte]]] = {
     val late = JobEnvelope.read(delivery.envelope).fold(_ => true, _.options.acksLate)
-    if (late) holding(delivery)(Semantics.settleWith(delivery, handling)(handle))
+    if (late) holding(delivery)(held => Semantics.settleWith(held, handling)(handle))
     else delivery.ack *> handle(delivery.envelope).attempt.as(delivery.envelope)
   }
 
   /** Renews the hold while the job runs. A hold that can no longer be renewed
     * cancels the job rather than letting it report work nobody will take
-    * (R-33). */
+    * (R-33). A job that rejects on loss is settled by that rejection alone. */
   private def holding(delivery: Delivery[F, Array[Byte]])(
-    work: F[Envelope[Array[Byte]]]
+    work: Delivery[F, Array[Byte]] => F[Envelope[Array[Byte]]]
   ): F[Envelope[Array[Byte]]] =
     settings.lease match {
-      case None => work
+      case None => work(delivery)
       case Some(lease) =>
-        val renewing: F[Throwable] =
-          (F.sleep(lease / 2) *> delivery.extend(lease)).foreverM[Unit].attempt.map {
-            case Left(failure) => failure
-            case Right(_) => LeaseLost(delivery.envelope.id.value)
+        val refuses = JobEnvelope
+          .read(delivery.envelope)
+          .fold(_ => false, _.options.rejectOnWorkerLost)
+        Ref.of[F, Boolean](false).flatMap { lost =>
+          val guarded = new Delivery[F, Array[Byte]] {
+            val envelope: Envelope[Array[Byte]] = delivery.envelope
+            def ack: F[Unit] = delivery.ack
+            def reject: F[Unit] = delivery.reject
+            def release: F[Unit] = lost.get.ifM(F.unit, delivery.release)
+            def deadLetter: F[Unit] = delivery.deadLetter
+            def extend(by: FiniteDuration): F[Unit] = delivery.extend(by)
           }
-        F.race(work, renewing).flatMap {
-          case Left(envelope) => F.pure(envelope)
-          case Right(_) =>
-            val lost = LeaseLost(delivery.envelope.id.value)
-            val refuses = JobEnvelope
-              .read(delivery.envelope)
-              .fold(_ => false, _.options.rejectOnWorkerLost)
-            if (refuses) delivery.deadLetter.attempt *> F.raiseError[Envelope[Array[Byte]]](lost)
-            else F.raiseError[Envelope[Array[Byte]]](lost)
+          val renewing: F[Throwable] =
+            (F.sleep(lease / 2) *> delivery.extend(lease)).foreverM[Unit].attempt.flatMap {
+              outcome =>
+                lost.set(refuses).as(outcome.swap.getOrElse(LeaseLost(delivery.envelope.id.value)))
+            }
+          F.race(work(guarded), renewing).flatMap {
+            case Left(envelope) => F.pure(envelope)
+            case Right(_) =>
+              val failure = LeaseLost(delivery.envelope.id.value)
+              if (refuses) delivery.deadLetter.attempt *> F.raiseError[Envelope[Array[Byte]]](failure)
+              else F.raiseError[Envelope[Array[Byte]]](failure)
+          }
         }
     }
 
