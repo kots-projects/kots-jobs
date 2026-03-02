@@ -26,9 +26,11 @@ trait Audit[F[_]] {
 
 object Audit {
 
+  val bound: Int = 1024
+
   def held[F[_]](ref: Ref[F, List[Denial]])(implicit F: Sync[F]): Audit[F] =
     new Audit[F] {
-      def denied(denial: Denial): F[Unit] = ref.update(_ :+ denial)
+      def denied(denial: Denial): F[Unit] = ref.update(kept => (kept :+ denial).takeRight(bound))
       def denials: F[List[Denial]] = ref.get
     }
 
