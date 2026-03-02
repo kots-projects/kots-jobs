@@ -30,13 +30,15 @@ object TaskProtocolV1 {
         .map(Json.fromJsonObject(_).noSpaces)
         .filter(_ != "{}")
       val retries = cursor.get[Int]("retries").getOrElse(0)
+      val moment = (name: String) =>
+        cursor.get[String](name).toOption.flatMap(TaskProtocolV2.instant)
       JobEnvelope(
         JobId(id),
         TaskName(task),
         args.noSpaces.getBytes(UTF_8),
-        JobOptions.default,
+        JobOptions.default.copy(notBefore = moment("eta")),
         retries + 1,
-        None,
+        moment("expires"),
         Set.empty,
         TaskProtocolV2.contentType,
         Nil,

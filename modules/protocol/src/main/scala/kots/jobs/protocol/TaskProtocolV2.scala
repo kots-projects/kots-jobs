@@ -20,7 +20,7 @@ object TaskProtocolV2 {
 
   private def moment(at: FiniteDuration): String = iso.format(Instant.ofEpochMilli(at.toMillis))
 
-  private def read(moment: String): Option[FiniteDuration] =
+  private[protocol] def instant(moment: String): Option[FiniteDuration] =
     try Some(java.time.OffsetDateTime.parse(moment).toInstant.toEpochMilli.millis)
     catch { case _: RuntimeException => None }
 
@@ -158,10 +158,10 @@ object TaskProtocolV2 {
         ignoreResult = headers.get("ignore_result").contains("true"),
         softTimeLimit = soft,
         hardTimeLimit = hard,
-        notBefore = headers.get("eta").filter(_.nonEmpty).filter(_ != "null").flatMap(read),
+        notBefore = headers.get("eta").filter(_.nonEmpty).filter(_ != "null").flatMap(instant),
       ),
       retries + 1,
-      headers.get("expires").filter(_.nonEmpty).filter(_ != "null").flatMap(read),
+      headers.get("expires").filter(_.nonEmpty).filter(_ != "null").flatMap(instant),
       stamps,
       contentType,
       chain,
