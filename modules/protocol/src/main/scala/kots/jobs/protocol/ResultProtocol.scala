@@ -68,6 +68,10 @@ object ResultProtocol {
       .noSpaces
   }
 
+  /** A string stays bare unless its text would read back as another type. */
+  private def bare(value: Json): String =
+    value.asString.filter(parser.parse(_).isLeft).getOrElse(value.noSpaces)
+
   /** Reads a record a foreign producer stored. A state neither side knows is
     * a parse failure, never a silent pending. */
   def read(text: String, task: TaskName): Either[JobFailure, JobRecord] =
@@ -99,7 +103,7 @@ object ResultProtocol {
         held,
         1,
         if (error.isDefined) None
-        else value.map(v => v.asString.getOrElse(v.noSpaces).getBytes(UTF_8)),
+        else value.map(v => bare(v).getBytes(UTF_8)),
         error,
       )
     }
