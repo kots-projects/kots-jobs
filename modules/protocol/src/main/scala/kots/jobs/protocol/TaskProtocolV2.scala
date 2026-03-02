@@ -20,6 +20,10 @@ object TaskProtocolV2 {
 
   private def moment(at: FiniteDuration): String = iso.format(Instant.ofEpochMilli(at.toMillis))
 
+  private[protocol] def attemptAfter(retries: Int): Either[JobFailure, Int] =
+    if (retries >= 0 && retries < Int.MaxValue) Right(retries + 1)
+    else Left(JobFailure.Malformed("retries"))
+
   private[protocol] def instant(moment: String): Option[FiniteDuration] =
     try Some(java.time.OffsetDateTime.parse(moment).toInstant.toEpochMilli.millis)
     catch { case _: RuntimeException => None }
@@ -137,7 +141,11 @@ object TaskProtocolV2 {
       grouped = embed.flatMap(_("chord")).filterNot(_.isNull).map(_.noSpaces)
       callbacks = Embedded.steps(embed.flatMap(_("callbacks")), held, reversed = false)
       errbacks = Embedded.steps(embed.flatMap(_("errbacks")), held, reversed = false)
-      retries = headers.get("retries").flatMap(_.toIntOption).getOrElse(0)
+      retries <- headers
+        .get("retries")
+        .filter(held => held.nonEmpty && held != "null")
+        .fold[Either[JobFailure, Int]](Right(0))(_.toIntOption.toRight(JobFailure.Malformed("retries")))
+      attempt <- TaskProtocolV2.attemptAfter(retries)
       limits = headers.get("timelimit").flatMap(parser.parse(_).toOption).flatMap(_.asArray)
       hard = limits.flatMap(_.lift(0)).flatMap(_.asNumber).map(_.toDouble.toLong.seconds)
       soft = limits.flatMap(_.lift(1)).flatMap(_.asNumber).map(_.toDouble.toLong.seconds)
@@ -160,7 +168,7 @@ object TaskProtocolV2 {
         hardTimeLimit = hard,
         notBefore = headers.get("eta").filter(_.nonEmpty).filter(_ != "null").flatMap(instant),
       ),
-      retries + 1,
+      attempt,
       headers.get("expires").filter(_.nonEmpty).filter(_ != "null").flatMap(instant),
       stamps,
       contentType,

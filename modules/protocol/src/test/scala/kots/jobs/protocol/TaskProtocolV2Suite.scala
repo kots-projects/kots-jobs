@@ -184,6 +184,25 @@ class TaskProtocolV2Suite extends FunSuite {
     )
   }
 
+  test("a retry count beyond the bound is a parse failure, not a wrapped attempt") {
+    assertEquals(
+      TaskProtocolV2.read(withHeader("retries", Int.MaxValue.toString)),
+      Left(JobFailure.Malformed("retries")),
+    )
+    assertEquals(
+      TaskProtocolV2.read(withHeader("retries", "-1")),
+      Left(JobFailure.Malformed("retries")),
+    )
+    assertEquals(
+      TaskProtocolV2.read(withHeader("retries", "many")),
+      Left(JobFailure.Malformed("retries")),
+    )
+    assertEquals(
+      TaskProtocolV2.read(withHeader("retries", (Int.MaxValue - 1).toString)).map(_.attempt),
+      Right(Int.MaxValue),
+    )
+  }
+
   test("a message with no identity is a parse failure naming the field") {
     val bare = TaskProtocolV2.write(job, "worker@host")
     val without = Envelope(MessageId("m"), bare.copy(headers = bare.headers - "id"), 1)

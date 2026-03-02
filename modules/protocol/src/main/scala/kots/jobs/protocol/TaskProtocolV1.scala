@@ -19,6 +19,9 @@ object TaskProtocolV1 {
         .left
         .map(_ => JobFailure.Undecodable(TaskName("unknown")))
       cursor = body.hcursor
+      held = cursor.downField("retries").focus.filterNot(_.isNull)
+      retries <- held.fold[Either[JobFailure, Int]](Right(0))(_.as[Int].left.map(_ => JobFailure.Malformed("retries")))
+      attempt <- TaskProtocolV2.attemptAfter(retries)
       task <- cursor.get[String]("task").left.map(_ => JobFailure.Malformed("task"))
       id <- cursor.get[String]("id").left.map(_ => JobFailure.Malformed("id"))
     } yield {
@@ -29,7 +32,6 @@ object TaskProtocolV1 {
         .flatMap(_.asObject)
         .map(Json.fromJsonObject(_).noSpaces)
         .filter(_ != "{}")
-      val retries = cursor.get[Int]("retries").getOrElse(0)
       val moment = (name: String) =>
         cursor.get[String](name).toOption.flatMap(TaskProtocolV2.instant)
       JobEnvelope(
@@ -37,7 +39,7 @@ object TaskProtocolV1 {
         TaskName(task),
         args.noSpaces.getBytes(UTF_8),
         JobOptions.default.copy(notBefore = moment("eta")),
-        retries + 1,
+        attempt,
         moment("expires"),
         Set.empty,
         TaskProtocolV2.contentType,

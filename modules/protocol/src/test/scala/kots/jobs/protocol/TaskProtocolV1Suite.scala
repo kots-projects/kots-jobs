@@ -37,4 +37,19 @@ class TaskProtocolV1Suite extends FunSuite {
     assertEquals(read.map(_.options.notBefore), Right(None))
     assertEquals(read.map(_.expiresAt), Right(None))
   }
+
+  test("a retry count outside the bound is a parse failure") {
+    List(Int.MaxValue.toString, "-1", "1.5", "\"many\"").foreach(retries =>
+      assertEquals(
+        TaskProtocolV1.read(received(s""","retries":$retries""")),
+        Left(JobFailure.Malformed("retries")),
+        retries,
+      )
+    )
+    assertEquals(
+      TaskProtocolV1.read(received(s""","retries":${Int.MaxValue - 1}""")).map(_.attempt),
+      Right(Int.MaxValue),
+    )
+    assertEquals(TaskProtocolV1.read(received(""","retries":null""")).map(_.attempt), Right(1))
+  }
 }
