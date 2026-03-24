@@ -424,25 +424,27 @@ abstract class JobsContract extends CatsEffectSuite {
 
   test("a worker never runs more jobs at once than it was allowed") {
     withRig { rig =>
-      (Ref.of[IO, Int](0), Ref.of[IO, Int](0)).tupled.flatMap { case (running, peak) =>
-        val crowded: Task[IO, String, String] =
-          Task.of(TaskName("crowded"), Codecs.text, Codecs.text)(value =>
-            running.updateAndGet(_ + 1).flatMap(n => peak.update(_ max n)) *>
-              IO.sleep(5.millis) *>
-              running.update(_ - 1).as(value)
-          )
-        val settings = WorkerSettings.default.withConcurrency(2)
-        val all = registry.register(crowded)
-        for {
-          _ <- List.range(0, 12).traverse_(n => rig.client.submit(crowded, n.toString))
-          _ <- Worker(rig.consumer, all, rig.results, settings).serve.use(_ => IO.sleep(300.millis))
-          highest <- peak.get
-          left <- rig.admin.depth(rig.destination)
-        } yield {
-          assert(highest <= 2, s" jobs ran at once against a bound of two")
-          assert(highest > 1, "the bound was never actually reached")
-          assertEquals(left.getOrElse(0L), 0L)
-        }
+      (Ref.of[IO, Int](0), Ref.of[IO, Int](0), Ref.of[IO, Int](0), Deferred[IO, Unit]).tupled.flatMap {
+        case (running, peak, finished, drained) =>
+          val crowded: Task[IO, String, String] =
+            Task.of(TaskName("crowded"), Codecs.text, Codecs.text)(value =>
+              running.updateAndGet(_ + 1).flatMap(n => peak.update(_ max n)) *>
+                IO.sleep(5.millis) *>
+                running.update(_ - 1) *>
+                finished.updateAndGet(_ + 1).flatMap(n => drained.complete(()).whenA(n == 12)).as(value)
+            )
+          val settings = WorkerSettings.default.withConcurrency(2)
+          val all = registry.register(crowded)
+          for {
+            _ <- List.range(0, 12).traverse_(n => rig.client.submit(crowded, n.toString))
+            _ <- Worker(rig.consumer, all, rig.results, settings).serve.use(_ => drained.get.timeout(30.seconds))
+            highest <- peak.get
+            left <- rig.admin.depth(rig.destination)
+          } yield {
+            assert(highest <= 2, s" jobs ran at once against a bound of two")
+            assert(highest > 1, "the bound was never actually reached")
+            assertEquals(left.getOrElse(0L), 0L)
+          }
       }
     }
   }
