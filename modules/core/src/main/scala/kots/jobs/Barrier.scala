@@ -20,8 +20,15 @@ final case class ChordState(expected: Int, produced: Map[Int, Array[Byte]]) {
     (0 until expected).toList.flatMap(produced.get)
 }
 
-/** Where one member of a group sits and what runs once they are all done. */
-final case class ChordRef(id: ChordId, index: Int, size: Int, callback: Step)
+/** Where one member of a group sits, what runs once they are all done, and
+  * what runs after that: a chord whose body is a chain. */
+final case class ChordRef(
+  id: ChordId,
+  index: Int,
+  size: Int,
+  callback: Step,
+  andThen: List[Step] = Nil,
+)
 
 /** Counts a group in, atomically, so its callback runs exactly once. */
 object Barrier {
