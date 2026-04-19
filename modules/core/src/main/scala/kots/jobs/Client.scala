@@ -98,6 +98,42 @@ final class Client[F[_]] private (
       _ <- sent(first, head.task.name)
     } yield new JobResult(last, chain.resultCodec, store)
 
+  /** Publishes a job named by its task, with its arguments already encoded.
+    * What an operator's surface and a foreign wire format both need. */
+  def submitRaw(
+    task: TaskName,
+    args: Array[Byte],
+    options: JobOptions,
+    contentType: ContentType,
+  ): F[JobId] =
+    for {
+      id <- ids.next
+      now <- F.realTime
+      route = routes.of(task)
+      envelope = JobEnvelope(
+        id,
+        task,
+        args,
+        options,
+        1,
+        options.expiresAfter.map(now + _),
+        Set.empty,
+        contentType,
+      )
+      producer <- F.fromOption(
+        producers.get(route.destination),
+        JobFailure.Unroutable(task, route.destination.name),
+      )
+      sealed_ <- signer.seal(envelope)
+      _ <-
+        if (options.ignoreResult) F.unit
+        else Results.record(store, JobRecord.pending(id, task)).void
+      _ <- options.countdown.fold(producer.send(routed(sealed_.message, route)))(
+        producer.sendAfter(routed(sealed_.message, route), _)
+      )
+      _ <- sent(id, task)
+    } yield id
+
   /** Publishes one signature, on its own argument where it has one. */
   def submit[A, B](signature: Signature[F, A, B], value: A): F[JobResult[F, B]] =
     submit(signature.task, signature.bound.getOrElse(value), signature.options, signature.stamps)
