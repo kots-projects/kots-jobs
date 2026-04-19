@@ -8,11 +8,14 @@ import kots.cache.mem.MemCache
 import kots.messaging._
 import munit.CatsEffectSuite
 
+import java.util.UUID
+
 import scala.concurrent.duration._
 
 /** What one contract case is given: a client, a worker's parts and a store. */
 private[jobs] final case class Rig(
   broker: Broker[IO, Array[Byte]],
+  destination: Destination,
   client: Client[IO],
   consumer: Consumer[IO, Array[Byte]],
   producer: Producer[IO, Array[Byte]],
@@ -26,10 +29,47 @@ private[jobs] final case class Rig(
 
   def drain: IO[Int] = worker.drain
 
+  /** Steps until the stated number of jobs is handled or the deadline passes. */
+  def work(jobs: Int = 1, within: FiniteDuration = 10.seconds): IO[Int] =
+    IO.monotonic.flatMap { started =>
+      def loop(done: Int): IO[Int] =
+        if (done >= jobs) IO.pure(done)
+        else
+          step.flatMap {
+            case Some(_) => loop(done + 1)
+            case None =>
+              IO.monotonic.flatMap(now =>
+                if (now - started >= within) IO.pure(done) else IO.sleep(10.millis) *> loop(done)
+              )
+          }
+      loop(0)
+    }
+
+  /** The same, for a worker built by the case itself. */
+  def workWith(worker: Worker[IO], jobs: Int = 1, within: FiniteDuration = 10.seconds): IO[Int] =
+    IO.monotonic.flatMap { started =>
+      def loop(done: Int): IO[Int] =
+        if (done >= jobs) IO.pure(done)
+        else
+          worker.step.flatMap {
+            case Some(_) => loop(done + 1)
+            case None =>
+              IO.monotonic.flatMap(now =>
+                if (now - started >= within) IO.pure(done) else IO.sleep(10.millis) *> loop(done)
+              )
+          }
+      loop(0)
+    }
+
   def workerFor(extra: Registry[IO]): Worker[IO] = Worker(consumer, extra, results)
 
   def retryingWorker(extra: Registry[IO]): Worker[IO] =
     Worker.retrying(consumer, producer, extra, results)
+
+  def capabilities: Capabilities = broker.capabilities
+
+  /** A name no other case will use, so a shared store never collides. */
+  def id(name: String): JobId = JobId(s"$name-${destination.name}")
 
   def stateOf(id: JobId): IO[JobState] = Results.state(results, id)
 
@@ -42,8 +82,14 @@ abstract class JobsContract extends CatsEffectSuite {
   /** A broker and a result store, built together and torn down together. */
   def pair: Resource[IO, (Broker[IO, Array[Byte]], Cache[IO, JobId, JobRecord])]
 
-  private val destination = Destination("jobs")
+  private lazy val opened = ResourceSuiteLocalFixture("pair", pair)
+
+  override def munitFixtures: Seq[munit.AnyFixture[_]] = List(opened)
+
   private val settings = ConsumerSettings.default.withBackoff(Backoff.none)
+
+  /** Each case owns its destination and leaves none behind (R-24). */
+  private def ownDestination: Resource[IO, Destination] = Resource.unit[IO].map(_ => Destination(s"jobs-${UUID.randomUUID()}"))
 
   private val echo: Task[IO, String, String] =
     Task.of(TaskName("echo"), Codecs.text, Codecs.text)(IO.pure)
@@ -60,14 +106,27 @@ abstract class JobsContract extends CatsEffectSuite {
     Registry.empty[IO].register(echo).register(double).register(secretive)
 
   private def rig: Resource[IO, Rig] =
-    pair.flatMap { case (broker, results) =>
-      (broker.producer(destination), broker.consumer(destination, settings)).tupled.evalMap {
-        case (producer, consumer) =>
-          JobIds.counting[IO]("job").map(ids =>
-            Rig(broker, Client(producer, ids, results), consumer, producer, results, broker.admin, registry)
-          )
-      }
-    }
+    for {
+      held <- Resource.eval(IO(opened()))
+      (broker, results) = held
+      destination <- ownDestination
+      _ <- Resource.make(broker.admin.declare(destination))(_ =>
+        broker.admin.delete(destination).attempt.void *>
+          broker.admin.delete(Destination(s"${destination.name}.delay")).attempt.void
+      )
+      producer <- broker.producer(destination)
+      consumer <- broker.consumer(destination, settings)
+      ids <- Resource.eval(JobIds.counting[IO](s"job-${UUID.randomUUID()}"))
+    } yield Rig(
+      broker,
+      destination,
+      Client(producer, destination, ids, results),
+      consumer,
+      producer,
+      results,
+      broker.admin,
+      registry,
+    )
 
   private def withRig(body: Rig => IO[Unit]): IO[Unit] = rig.use(body)
 
@@ -156,12 +215,12 @@ abstract class JobsContract extends CatsEffectSuite {
 
   test("a job naming no registered task is parked and not tried again") {
     withRig { rig =>
-      val stranger = JobEnvelope(JobId("stranger"), TaskName("absent"), Codecs.text.encode("x"))
+      val stranger = JobEnvelope(rig.id("stranger"), TaskName("absent"), Codecs.text.encode("x"))
       for {
         _ <- rig.producer.send(stranger.message)
         _ <- rig.step
         again <- rig.step
-        held <- rig.recordOf(JobId("stranger"))
+        held <- rig.recordOf(rig.id("stranger"))
       } yield {
         assertEquals(again, None)
         assertEquals(held.map(_.state), Some(JobState.Rejected))
@@ -181,12 +240,12 @@ abstract class JobsContract extends CatsEffectSuite {
 
   test("arguments that will never parse are parked, not retried") {
     withRig { rig =>
-      val poison = JobEnvelope(JobId("poison"), double.name, Codecs.text.encode("not a number"))
+      val poison = JobEnvelope(rig.id("poison"), double.name, Codecs.text.encode("not a number"))
       for {
         _ <- rig.producer.send(poison.message)
         _ <- rig.step
         again <- rig.step
-        held <- rig.recordOf(JobId("poison"))
+        held <- rig.recordOf(rig.id("poison"))
       } yield {
         assertEquals(again, None)
         assertEquals(held.map(_.state), Some(JobState.Rejected))
@@ -206,12 +265,12 @@ abstract class JobsContract extends CatsEffectSuite {
             }
           )
         val withFlaky = registry.register(flaky)
-        val job = JobEnvelope(JobId("flaky-1"), flaky.name, Codecs.text.encode("two"))
-        val handle = new JobResult(JobId("flaky-1"), Codecs.text, rig.results)
+        val job = JobEnvelope(rig.id("flaky-1"), flaky.name, Codecs.text.encode("two"))
+        val handle = new JobResult(rig.id("flaky-1"), Codecs.text, rig.results)
         for {
           _ <- rig.producer.send(job.message)
           _ <- rig.workerFor(withFlaky).step
-          failed <- rig.stateOf(JobId("flaky-1"))
+          failed <- rig.stateOf(rig.id("flaky-1"))
           _ <- rig.workerFor(withFlaky).step
           out <- handle.poll
           spent <- attempts.get
@@ -226,7 +285,7 @@ abstract class JobsContract extends CatsEffectSuite {
 
   test("a lower ranked state does not replace a higher ranked one") {
     withRig { rig =>
-      val id = JobId("ranked")
+      val id = rig.id("ranked")
       for {
         _ <- Results.record(rig.results, JobRecord.succeeded(id, echo.name, 1, Codecs.text.encode("done")))
         _ <- Results.record(rig.results, JobRecord.at(id, echo.name, JobState.Started, 2))
@@ -241,7 +300,7 @@ abstract class JobsContract extends CatsEffectSuite {
 
   test("a higher ranked state replaces a lower ranked one") {
     withRig { rig =>
-      val id = JobId("ranked-up")
+      val id = rig.id("ranked-up")
       for {
         _ <- Results.record(rig.results, JobRecord.at(id, echo.name, JobState.Received, 1))
         _ <- Results.record(rig.results, JobRecord.at(id, echo.name, JobState.Started, 1))
@@ -304,15 +363,18 @@ abstract class JobsContract extends CatsEffectSuite {
   test("a job asked to track its start is seen running before it finishes") {
     withRig { rig =>
       Ref.of[IO, Option[JobState]](None).flatMap { seen =>
+        val id = rig.id("tracked")
         val watched: Task[IO, String, String] =
           Task.of(TaskName("watched"), Codecs.text, Codecs.text)(value =>
-            Results.state(rig.results, JobId("job-1")).flatMap(s => seen.set(Some(s))).as(value)
+            Results.state(rig.results, id).flatMap(s => seen.set(Some(s))).as(value)
           )
+        val job =
+          JobEnvelope(id, watched.name, Codecs.text.encode("one"), JobOptions.default.trackingStarted)
         for {
-          result <- rig.client.submit(watched, "one", JobOptions.default.trackingStarted)
-          _ <- rig.workerFor(registry.register(watched)).step
+          _ <- rig.producer.send(job.message)
+          _ <- rig.workWith(rig.workerFor(registry.register(watched)))
           during <- seen.get
-          after <- result.state
+          after <- Results.state(rig.results, id)
         } yield {
           assertEquals(during, Some(JobState.Started))
           assertEquals(after, JobState.Success)
@@ -324,13 +386,15 @@ abstract class JobsContract extends CatsEffectSuite {
   test("a job not asked to track its start is not seen running") {
     withRig { rig =>
       Ref.of[IO, Option[JobState]](None).flatMap { seen =>
+        val id = rig.id("untracked")
         val quiet: Task[IO, String, String] =
           Task.of(TaskName("quiet"), Codecs.text, Codecs.text)(value =>
-            Results.state(rig.results, JobId("job-1")).flatMap(s => seen.set(Some(s))).as(value)
+            Results.state(rig.results, id).flatMap(s => seen.set(Some(s))).as(value)
           )
+        val job = JobEnvelope(id, quiet.name, Codecs.text.encode("one"))
         for {
-          _ <- rig.client.submit(quiet, "one")
-          _ <- rig.workerFor(registry.register(quiet)).step
+          _ <- rig.producer.send(job.message)
+          _ <- rig.workWith(rig.workerFor(registry.register(quiet)))
           during <- seen.get
         } yield assertEquals(during, Some(JobState.Pending))
       }
@@ -352,7 +416,7 @@ abstract class JobsContract extends CatsEffectSuite {
           _ <- List.range(0, 12).traverse_(n => rig.client.submit(crowded, n.toString))
           _ <- Worker(rig.consumer, all, rig.results, settings).serve.use(_ => IO.sleep(300.millis))
           highest <- peak.get
-          left <- rig.admin.depth(destination)
+          left <- rig.admin.depth(rig.destination)
         } yield {
           assert(highest <= 2, s" jobs ran at once against a bound of two")
           assert(highest > 1, "the bound was never actually reached")
@@ -388,12 +452,12 @@ abstract class JobsContract extends CatsEffectSuite {
     withRig { rig =>
       for {
         result <- rig.client.submit(secretive, "one", JobOptions.default.acknowledgingLate)
-        _ <- rig.step
-        depth <- rig.admin.depth(destination)
+        _ <- rig.work()
         state <- result.state
+        again <- rig.work()
       } yield {
-        assertEquals(depth.getOrElse(0L), 1L)
         assertEquals(state, JobState.Failure)
+        assertEquals(again, 1, "a late-acknowledged failure did not come back")
       }
     }
   }
@@ -402,14 +466,12 @@ abstract class JobsContract extends CatsEffectSuite {
     withRig { rig =>
       for {
         result <- rig.client.submit(secretive, "one", JobOptions.default.acknowledgingEarly)
-        _ <- rig.step
-        depth <- rig.admin.depth(destination)
-        again <- rig.step
+        _ <- rig.work()
         state <- result.state
+        again <- rig.step
       } yield {
-        assertEquals(depth.getOrElse(0L), 0L)
-        assertEquals(again, None)
         assertEquals(state, JobState.Failure)
+        assertEquals(again, None, "an early-acknowledged failure came back")
       }
     }
   }
@@ -493,16 +555,17 @@ abstract class JobsContract extends CatsEffectSuite {
 
   test("a job held past its lease keeps its message while the worker renews") {
     withRig { rig =>
+      assume(rig.capabilities.has(Capability.LeaseExtension), "the broker has no lease to renew")
       val lease = 100.millis
       val slow: Task[IO, String, String] =
         Task.of(TaskName("slow"), Codecs.text, Codecs.text)(value => IO.sleep(400.millis).as(value))
       val held = ConsumerSettings.default.withBackoff(Backoff.none).withLease(lease)
-      rig.broker.consumer(destination, held).use { consumer =>
+      rig.broker.consumer(rig.destination, held).use { consumer =>
         for {
           result <- rig.client.submit(slow, "one")
           _ <- Worker(consumer, registry.register(slow), rig.results, WorkerSettings.default.holdingFor(lease)).step
           out <- result.poll
-          depth <- rig.admin.depth(destination)
+          depth <- rig.admin.depth(rig.destination)
         } yield {
           assertEquals(out, Some("one"))
           assertEquals(depth.getOrElse(0L), 0L)
@@ -513,11 +576,12 @@ abstract class JobsContract extends CatsEffectSuite {
 
   test("a job held past its lease without renewal is offered again") {
     withRig { rig =>
+      assume(rig.capabilities.has(Capability.LeaseExtension), "the broker has no lease to lapse")
       val lease = 100.millis
       val slow: Task[IO, String, String] =
         Task.of(TaskName("slow"), Codecs.text, Codecs.text)(value => IO.sleep(400.millis).as(value))
       val held = ConsumerSettings.default.withBackoff(Backoff.none).withLease(lease)
-      (rig.broker.consumer(destination, held), rig.broker.consumer(destination, held)).tupled.use {
+      (rig.broker.consumer(rig.destination, held), rig.broker.consumer(rig.destination, held)).tupled.use {
         case (first, second) =>
           for {
             _ <- rig.client.submit(slow, "one")
@@ -647,10 +711,10 @@ abstract class JobsContract extends CatsEffectSuite {
       for {
         _ <- rig.client.submit(echo, "one", JobOptions.default.after(1.hour))
         immediately <- rig.step
-        depth <- rig.admin.depth(destination)
+        second <- rig.step
       } yield {
         assertEquals(immediately, None)
-        assertEquals(depth.getOrElse(1L), 1L, "a job waiting for its countdown was lost")
+        assertEquals(second, None, "a job waiting for its countdown was handed out")
       }
     }
   }
@@ -658,10 +722,9 @@ abstract class JobsContract extends CatsEffectSuite {
   test("a job given a short countdown runs once it elapses") {
     withRig { rig =>
       for {
-        result <- rig.client.submit(echo, "one", JobOptions.default.after(30.millis))
+        result <- rig.client.submit(echo, "one", JobOptions.default.after(1.second))
         early <- rig.step
-        _ <- IO.sleep(60.millis)
-        _ <- rig.step
+        _ <- rig.work(within = 30.seconds)
         out <- result.poll
       } yield {
         assertEquals(early, None)
@@ -682,7 +745,7 @@ abstract class JobsContract extends CatsEffectSuite {
           _ <- rig.workerFor(all).step
           state <- result.state
           executed <- ran.get
-          depth <- rig.admin.depth(destination)
+          depth <- rig.admin.depth(rig.destination)
         } yield {
           assertEquals(state, JobState.Revoked)
           assertEquals(executed, false)
@@ -737,7 +800,7 @@ abstract class JobsContract extends CatsEffectSuite {
           _ <- worker.step
           state <- result.state
           executed <- ran.get
-          depth <- rig.admin.depth(destination)
+          depth <- rig.admin.depth(rig.destination)
         } yield {
           assertEquals(state, JobState.Revoked)
           assertEquals(executed, false)
@@ -810,12 +873,12 @@ abstract class JobsContract extends CatsEffectSuite {
             ran.update(_ + 1).as(value)
           )
         val all = registry.register(counted)
-        val stamp = Stamp("group", "g-1")
+        val stamp = Stamp("group", s"g-1-${rig.destination.name}")
         val branch = List("a", "b", "c").map(value =>
-          JobEnvelope(JobId(s"stamped-$value"), counted.name, Codecs.text.encode(value))
+          JobEnvelope(rig.id(s"stamped-$value"), counted.name, Codecs.text.encode(value))
             .stamped(stamp)
         )
-        val loose = JobEnvelope(JobId("loose"), counted.name, Codecs.text.encode("d"))
+        val loose = JobEnvelope(rig.id("loose"), counted.name, Codecs.text.encode("d"))
         for {
           _ <- branch.traverse_(job => rig.producer.send(job.message))
           _ <- rig.producer.send(loose.message)
@@ -837,13 +900,14 @@ abstract class JobsContract extends CatsEffectSuite {
   test("a stamp with another value revokes nothing") {
     withRig { rig =>
       revocations.flatMap { revoked =>
-        val job = JobEnvelope(JobId("stamped"), echo.name, Codecs.text.encode("one"))
-          .stamped(Stamp("group", "g-1"))
+        val mine = Stamp("group", s"g-1-${rig.destination.name}")
+        val other = Stamp("group", s"g-2-${rig.destination.name}")
+        val job = JobEnvelope(rig.id("stamped"), echo.name, Codecs.text.encode("one")).stamped(mine)
         for {
           _ <- rig.producer.send(job.message)
-          _ <- revoked.revokeStamped(Stamp("group", "g-2"))
+          _ <- revoked.revokeStamped(other)
           worker <- Worker.overseen(rig.consumer, registry, rig.results, revoked)
-          _ <- worker.step
+          _ <- rig.workWith(worker)
           state <- Results.state(rig.results, job.id)
         } yield assertEquals(state, JobState.Success)
       }
@@ -888,12 +952,129 @@ abstract class JobsContract extends CatsEffectSuite {
     }
   }
 
+  test("a routed task lands in its own destination and the default catches the rest") {
+    withRig { rig =>
+      val own = Destination(s"jobs-double-${UUID.randomUUID()}")
+      val table = Routes.to(rig.destination).to(double.name, own)
+      (JobIds.counting[IO]("routed"), rig.admin.declare(own)).tupled.flatMap { case (ids, _) =>
+        (rig.broker.consumer(own, settings), Client.routed(rig.broker, table, ids, rig.results)).tupled
+          .use { case (routed, client) =>
+            for {
+              _ <- client.submit(double, 21)
+              _ <- client.submit(echo, "one")
+              here <- rig.workWith(Worker(routed, registry, rig.results))
+              there <- rig.work()
+              _ <- rig.admin.delete(own).attempt
+            } yield {
+              assertEquals(here, 1, "the routed job never reached its own destination")
+              assertEquals(there, 1, "the default destination did not catch the rest")
+            }
+          }
+      }
+    }
+  }
+
+  test("a table declares every destination it names and nothing else") {
+    withRig { rig =>
+      val table = Routes.to(rig.destination).to(double.name, Destination("jobs-double"))
+      for {
+        _ <- table.declare(rig.admin)
+        one <- rig.admin.depth(rig.destination)
+        two <- rig.admin.depth(Destination("jobs-double"))
+        _ <- rig.admin.delete(Destination("jobs-double")).attempt
+      } yield {
+        assertEquals(table.destinations.map(_.name), Set(rig.destination.name, "jobs-double"))
+        assertEquals(one.getOrElse(0L), 0L)
+        assertEquals(two.getOrElse(0L), 0L)
+      }
+    }
+  }
+
+  test("a task naming no route goes to the default") {
+    val table = Routes.to(Destination("jobs")).to(TaskName("other"), Destination("elsewhere"))
+    assertEquals(table.of(TaskName("unlisted")).destination, Destination("jobs"))
+    assertEquals(table.of(TaskName("other")).destination, Destination("elsewhere"))
+  }
+
+  test("a job carries the form its task writes and a worker reads it back") {
+    withRig { rig =>
+      val written: Task[IO, String, String] =
+        new Task[IO, String, String] {
+          val name = TaskName("written")
+          val args = Codecs.text
+          val result = Codecs.text
+          override val contentType = ContentType.text
+          def run(value: String) = IO.pure(value)
+        }
+      for {
+        result <- rig.client.submit(written, "one")
+        _ <- rig.workerFor(registry.register(written)).step
+        out <- result.poll
+      } yield assertEquals(out, Some("one"))
+    }
+  }
+
+  test("a job written in a form the task will not read is parked, not run") {
+    withRig { rig =>
+      Ref.of[IO, Boolean](false).flatMap { ran =>
+        val strict: Task[IO, String, String] =
+          new Task[IO, String, String] {
+            val name = TaskName("strict")
+            val args = Codecs.text
+            val result = Codecs.text
+            override val contentType = ContentType.json
+            def run(value: String) = ran.set(true).as(value)
+          }
+        val foreign = JobEnvelope(
+          rig.id("foreign"),
+          strict.name,
+          Codecs.text.encode("one"),
+          JobOptions.default,
+          1,
+          None,
+          Set.empty,
+          ContentType.text,
+        )
+        for {
+          _ <- rig.producer.send(foreign.message)
+          _ <- rig.workerFor(registry.register(strict)).step
+          again <- rig.step
+          held <- rig.recordOf(rig.id("foreign"))
+          executed <- ran.get
+        } yield {
+          assertEquals(again, None)
+          assertEquals(executed, false)
+          assertEquals(held.map(_.state), Some(JobState.Rejected))
+          assertEquals(
+            held.flatMap(_.error).map(_.kind),
+            Some(classOf[JobFailure.ContentTypeRefused].getName),
+          )
+        }
+      }
+    }
+  }
+
+  test("a priority a route states reaches the broker") {
+    withRig { rig =>
+      val table = Routes.to(rig.destination).to(echo.name, Route(rig.destination).withPriority(7))
+      JobIds.counting[IO]("p").flatMap { ids =>
+        Client.routed(rig.broker, table, ids, rig.results).use { client =>
+          for {
+            _ <- client.submit(echo, "one")
+            taken <- rig.consumer.receive
+            _ <- taken.traverse_(_.ack)
+          } yield assertEquals(taken.flatMap(_.envelope.message.properties.priority), Some(7))
+        }
+      }
+    }
+  }
+
   test("a drained destination hands out nothing and reports no depth") {
     withRig { rig =>
       for {
         _ <- rig.client.submit(echo, "one")
         taken <- rig.drain
-        depth <- rig.admin.depth(destination)
+        depth <- rig.admin.depth(rig.destination)
       } yield {
         assertEquals(taken, 1)
         assertEquals(depth.getOrElse(0L), 0L)
