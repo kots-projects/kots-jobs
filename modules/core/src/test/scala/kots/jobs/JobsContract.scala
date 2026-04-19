@@ -11,6 +11,7 @@ import scala.concurrent.duration._
 
 /** What one contract case is given: a client, a worker's parts and a store. */
 private[jobs] final case class Rig(
+  broker: Broker[IO, Array[Byte]],
   client: Client[IO],
   consumer: Consumer[IO, Array[Byte]],
   producer: Producer[IO, Array[Byte]],
@@ -55,7 +56,7 @@ abstract class JobsContract extends CatsEffectSuite {
       (broker.producer(destination), broker.consumer(destination, settings)).tupled.evalMap {
         case (producer, consumer) =>
           JobIds.counting[IO]("job").map(ids =>
-            Rig(Client(producer, ids, results), consumer, producer, results, broker.admin, registry)
+            Rig(broker, Client(producer, ids, results), consumer, producer, results, broker.admin, registry)
           )
       }
     }
@@ -324,6 +325,199 @@ abstract class JobsContract extends CatsEffectSuite {
           _ <- Worker.step(rig.consumer, registry.register(quiet), rig.results)
           during <- seen.get
         } yield assertEquals(during, Some(JobState.Pending))
+      }
+    }
+  }
+
+  test("a worker never runs more jobs at once than it was allowed") {
+    withRig { rig =>
+      (Ref.of[IO, Int](0), Ref.of[IO, Int](0)).tupled.flatMap { case (running, peak) =>
+        val crowded: Task[IO, String, String] =
+          Task.of(TaskName("crowded"), Codecs.text, Codecs.text)(value =>
+            running.updateAndGet(_ + 1).flatMap(n => peak.update(_ max n)) *>
+              IO.sleep(5.millis) *>
+              running.update(_ - 1).as(value)
+          )
+        val settings = WorkerSettings.default.withConcurrency(2)
+        val all = registry.register(crowded)
+        for {
+          _ <- List.range(0, 12).traverse_(n => rig.client.submit(crowded, n.toString))
+          _ <- Worker.serve(rig.consumer, all, rig.results, settings).use(_ => IO.sleep(300.millis))
+          highest <- peak.get
+          left <- rig.admin.depth(destination)
+        } yield {
+          assert(highest <= 2, s" jobs ran at once against a bound of two")
+          assert(highest > 1, "the bound was never actually reached")
+          assertEquals(left.getOrElse(0L), 0L)
+        }
+      }
+    }
+  }
+
+  test("a worker let go finishes the job it is holding") {
+    withRig { rig =>
+      Ref.of[IO, Boolean](false).flatMap { finished =>
+        val slow: Task[IO, String, String] =
+          Task.of(TaskName("slow"), Codecs.text, Codecs.text)(value =>
+            IO.sleep(100.millis) *> finished.set(true).as(value)
+          )
+        for {
+          result <- rig.client.submit(slow, "one")
+          _ <- Worker
+            .serve(rig.consumer, registry.register(slow), rig.results, WorkerSettings.default)
+            .use(_ => IO.sleep(30.millis))
+          done <- finished.get
+          state <- result.state
+        } yield {
+          assertEquals(done, true)
+          assertEquals(state, JobState.Success)
+        }
+      }
+    }
+  }
+
+  test("a job acknowledged late comes back when it fails") {
+    withRig { rig =>
+      for {
+        result <- rig.client.submit(secretive, "one", JobOptions.default.acknowledgingLate)
+        _ <- rig.step
+        depth <- rig.admin.depth(destination)
+        state <- result.state
+      } yield {
+        assertEquals(depth.getOrElse(0L), 1L)
+        assertEquals(state, JobState.Failure)
+      }
+    }
+  }
+
+  test("a job acknowledged early is gone even though it failed") {
+    withRig { rig =>
+      for {
+        result <- rig.client.submit(secretive, "one", JobOptions.default.acknowledgingEarly)
+        _ <- rig.step
+        depth <- rig.admin.depth(destination)
+        again <- rig.step
+        state <- result.state
+      } yield {
+        assertEquals(depth.getOrElse(0L), 0L)
+        assertEquals(again, None)
+        assertEquals(state, JobState.Failure)
+      }
+    }
+  }
+
+  test("a job past its soft limit is stopped and allowed to clean up") {
+    withRig { rig =>
+      Ref.of[IO, Boolean](false).flatMap { cleaned =>
+        val endless: Task[IO, String, String] =
+          Task.of(TaskName("endless"), Codecs.text, Codecs.text)(value =>
+            (IO.sleep(1.hour).as(value)).onCancel(cleaned.set(true))
+          )
+        for {
+          result <- rig.client.submit(
+            endless,
+            "one",
+            JobOptions.default.withSoftTimeLimit(50.millis),
+          )
+          _ <- Worker.step(rig.consumer, registry.register(endless), rig.results)
+          held <- rig.recordOf(result.id)
+          tidied <- cleaned.get
+        } yield {
+          assertEquals(held.map(_.state), Some(JobState.Failure))
+          assertEquals(held.flatMap(_.error).map(_.kind), Some(classOf[SoftTimeLimitExceeded].getName))
+          assertEquals(tidied, true)
+        }
+      }
+    }
+  }
+
+  test("a job past its hard limit is stopped outright") {
+    withRig { rig =>
+      val endless: Task[IO, String, String] =
+        Task.of(TaskName("endless"), Codecs.text, Codecs.text)(value => IO.sleep(1.hour).as(value))
+      for {
+        result <- rig.client.submit(
+          endless,
+          "one",
+          JobOptions.default.withHardTimeLimit(50.millis),
+        )
+        _ <- Worker.step(rig.consumer, registry.register(endless), rig.results)
+        held <- rig.recordOf(result.id)
+      } yield {
+        assertEquals(held.map(_.state), Some(JobState.Failure))
+        assertEquals(held.flatMap(_.error).map(_.kind), Some(classOf[TimeLimitExceeded].getName))
+      }
+    }
+  }
+
+  test("a job with both limits is stopped by the softer of the two") {
+    withRig { rig =>
+      val endless: Task[IO, String, String] =
+        Task.of(TaskName("endless"), Codecs.text, Codecs.text)(value => IO.sleep(1.hour).as(value))
+      for {
+        result <- rig.client.submit(
+          endless,
+          "one",
+          JobOptions.default.withSoftTimeLimit(30.millis).withHardTimeLimit(2.seconds),
+        )
+        _ <- Worker.step(rig.consumer, registry.register(endless), rig.results)
+        held <- rig.recordOf(result.id)
+      } yield assertEquals(
+        held.flatMap(_.error).map(_.kind),
+        Some(classOf[SoftTimeLimitExceeded].getName),
+      )
+    }
+  }
+
+  test("a job that finishes within its limits is untouched by them") {
+    withRig { rig =>
+      for {
+        result <- rig.client.submit(
+          echo,
+          "one",
+          JobOptions.default.withSoftTimeLimit(1.minute).withHardTimeLimit(2.minutes),
+        )
+        _ <- rig.step
+        out <- result.poll
+      } yield assertEquals(out, Some("one"))
+    }
+  }
+
+  test("a job held past its lease keeps its message while the worker renews") {
+    withRig { rig =>
+      val lease = 100.millis
+      val slow: Task[IO, String, String] =
+        Task.of(TaskName("slow"), Codecs.text, Codecs.text)(value => IO.sleep(400.millis).as(value))
+      val held = ConsumerSettings.default.withBackoff(Backoff.none).withLease(lease)
+      rig.broker.consumer(destination, held).use { consumer =>
+        for {
+          result <- rig.client.submit(slow, "one")
+          _ <- Worker.step(consumer, registry.register(slow), rig.results, WorkerSettings.default.holdingFor(lease))
+          out <- result.poll
+          depth <- rig.admin.depth(destination)
+        } yield {
+          assertEquals(out, Some("one"))
+          assertEquals(depth.getOrElse(0L), 0L)
+        }
+      }
+    }
+  }
+
+  test("a job held past its lease without renewal is offered again") {
+    withRig { rig =>
+      val lease = 100.millis
+      val slow: Task[IO, String, String] =
+        Task.of(TaskName("slow"), Codecs.text, Codecs.text)(value => IO.sleep(400.millis).as(value))
+      val held = ConsumerSettings.default.withBackoff(Backoff.none).withLease(lease)
+      (rig.broker.consumer(destination, held), rig.broker.consumer(destination, held)).tupled.use {
+        case (first, second) =>
+          for {
+            _ <- rig.client.submit(slow, "one")
+            running <- Worker.step(first, registry.register(slow), rig.results).start
+            _ <- IO.sleep(250.millis)
+            offered <- second.receive
+            _ <- running.cancel
+          } yield assert(offered.isDefined, "an unrenewed lease did not lapse")
       }
     }
   }
