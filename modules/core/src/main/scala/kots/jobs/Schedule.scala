@@ -19,6 +19,19 @@ object Schedule {
       Some(after.plusNanos(interval.toNanos max 1L))
   }
 
+  /** Due at a moment of the sun's day, for a place on the surface. */
+  final case class Sun(event: SolarEvent, place: Place) extends Schedule {
+
+    private val searchDays = 400
+
+    def next(after: Instant, zone: ZoneId): Option[Instant] =
+      Iterator
+        .iterate(after.atZone(zone).toLocalDate.minusDays(1))(_.plusDays(1))
+        .take(searchDays)
+        .flatMap(day => Solar.at(event, day, place))
+        .find(_.isAfter(after))
+  }
+
   /** Due at the minutes, hours and days the fields name, in a stated zone. */
   final case class Cron(
     minutes: Set[Int],
