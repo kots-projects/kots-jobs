@@ -22,7 +22,26 @@ final class Worker[F[_]] private (
   val adjustable: Option[Adjustable[F]],
   events: Events[F],
   name: String,
+  signer: Option[Signer[F]],
 )(implicit F: Temporal[F]) {
+
+  /** The same worker, refusing any job that does not arrive sealed. */
+  def requiring(seal: Signer[F]): Worker[F] =
+    new Worker(
+      consumer,
+      registry,
+      store,
+      settings,
+      republish,
+      entropy,
+      revocations,
+      state,
+      barrier,
+      adjustable,
+      events,
+      name,
+      Some(seal),
+    )
 
   /** Tells the feed, unless this worker has been told to stay quiet. */
   private def say(event: Instant => JobEvent): F[Unit] =
@@ -82,7 +101,17 @@ final class Worker[F[_]] private (
 
   /** Resolves one received message, runs it and records its outcome. */
   def handle(envelope: Envelope[Array[Byte]]): F[Settlement] =
-    F.fromEither(JobEnvelope.read(envelope)).flatMap(run)
+    F.fromEither(JobEnvelope.read(envelope)).flatMap(job => checked(job).flatMap(run))
+
+  /** A job whose seal does not hold is recorded rejected before it is parked. */
+  private def checked(job: JobEnvelope): F[JobEnvelope] =
+    signer.fold(F.pure(job))(_.verify(job)).handleErrorWith {
+      case failure: JobFailure =>
+        say(JobEvent.Rejected(job.id, job.task, name, _, failure.getClass.getName)) *>
+          write(job, JobRecord.rejected(job.id, job.task, job.attempt, JobError.of(failure))) *>
+          F.raiseError[JobEnvelope](failure)
+      case other => F.raiseError[JobEnvelope](other)
+    }
 
   private def run(job: JobEnvelope): F[Settlement] =
     state.traverse_(_.reserve(job)) *>
@@ -295,7 +324,7 @@ object Worker {
     store: Cache[F, JobId, JobRecord],
     settings: WorkerSettings = WorkerSettings.default,
   ): Worker[F] =
-    new Worker(consumer, registry, store, settings, None, Entropy.const[F](0.5d), None, None, None, None, Events.noop[F], "worker")
+    new Worker(consumer, registry, store, settings, None, Entropy.const[F](0.5d), None, None, None, None, Events.noop[F], "worker", None)
 
   /** A worker that offers a failed job again itself, on its own budget. */
   def retrying[F[_]: Temporal](
@@ -316,7 +345,7 @@ object Worker {
     settings: WorkerSettings,
     entropy: Entropy[F],
   ): Worker[F] =
-    new Worker(consumer, registry, store, settings, Some(producer), entropy, None, None, None, None, Events.noop[F], "worker")
+    new Worker(consumer, registry, store, settings, Some(producer), entropy, None, None, None, None, Events.noop[F], "worker", None)
 
   /** A worker that can say what it is doing and be told to stop a job. */
   def overseen[F[_]: Temporal](
@@ -340,6 +369,7 @@ object Worker {
         None,
         Events.noop[F],
         "worker",
+        None,
       )
     )
 
@@ -373,6 +403,7 @@ object Worker {
       None,
       Events.noop[F],
       "worker",
+      None,
     )
 
   /** A managed worker that says nothing to a feed. */
@@ -425,6 +456,7 @@ object Worker {
         Some(adjustable),
         events,
         name,
+        None,
       )
     )
 }
