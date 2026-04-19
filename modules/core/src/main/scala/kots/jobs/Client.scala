@@ -11,7 +11,15 @@ final class Client[F[_]] private (
   routes: Routes,
   ids: JobIds[F],
   store: Cache[F, JobId, JobRecord],
+  events: Events[F],
 )(implicit F: Temporal[F]) {
+
+  /** The same client, telling a feed about everything it publishes. */
+  def telling(feed: Events[F]): Client[F] =
+    new Client(producers, routes, ids, store, feed)
+
+  private def sent(id: JobId, task: TaskName): F[Unit] =
+    F.realTimeInstant.flatMap(now => events.emit(JobEvent.Sent(id, task, now)))
 
   /** Publishes one job under the task's own options. */
   def submit[A, B](task: Task[F, A, B], value: A): F[JobResult[F, B]] =
@@ -51,6 +59,7 @@ final class Client[F[_]] private (
         else Results.record(store, JobRecord.pending(id, task.name)).void
       message = routed(envelope.message, route)
       _ <- options.countdown.fold(producer.send(message))(producer.sendAfter(message, _))
+      _ <- sent(id, task.name)
     } yield new JobResult(id, task.result, store)
 
   /** Publishes a chain: every step is given its identity before the first runs. */
@@ -80,6 +89,7 @@ final class Client[F[_]] private (
       )
       _ <- Results.record(store, JobRecord.pending(first, head.task.name)).void
       _ <- producer.send(routed(envelope.message, route))
+      _ <- sent(first, head.task.name)
     } yield new JobResult(last, chain.resultCodec, store)
 
   /** Publishes one signature, on its own argument where it has one. */
@@ -134,6 +144,7 @@ final class Client[F[_]] private (
           )
           _ <- Results.record(store, JobRecord.pending(id, member.task.name)).void
           _ <- producer.send(routed(envelope.message, route))
+          _ <- sent(id, member.task.name)
         } yield ()
       }
     } yield members.map(_._3)
@@ -160,7 +171,7 @@ object Client {
     ids: JobIds[F],
     store: Cache[F, JobId, JobRecord],
   ): Client[F] =
-    new Client(Map(destination -> producer), Routes.to(destination), ids, store)
+    new Client(Map(destination -> producer), Routes.to(destination), ids, store, Events.noop[F])
 
   /** A client that opens one producer per destination its table names. */
   def routed[F[_]: Temporal](
@@ -172,5 +183,5 @@ object Client {
     routes.destinations.toList
       .sortBy(_.name)
       .traverse(destination => broker.producer(destination).map(destination -> _))
-      .map(opened => new Client(opened.toMap, routes, ids, store))
+      .map(opened => new Client(opened.toMap, routes, ids, store, Events.noop[F]))
 }
