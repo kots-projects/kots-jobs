@@ -17,6 +17,7 @@ final case class JobEnvelope(
   continuation: List[Step] = Nil,
   onSuccess: Option[Step] = None,
   onError: Option[Step] = None,
+  chord: Option[ChordRef] = None,
 ) {
 
   /** The same job, labelled so a whole branch can be revoked at once. */
@@ -38,6 +39,14 @@ final case class JobEnvelope(
          else Map(JobEnvelope.continuationHeader -> Continuation.write(continuation))) ++
         onSuccess.map(s => JobEnvelope.onSuccessHeader -> Continuation.write(List(s))) ++
         onError.map(s => JobEnvelope.onErrorHeader -> Continuation.write(List(s))) ++
+        chord.toList.flatMap(c =>
+          Map(
+            JobEnvelope.chordIdHeader -> c.id.value,
+            JobEnvelope.chordIndexHeader -> c.index.toString,
+            JobEnvelope.chordSizeHeader -> c.size.toString,
+            JobEnvelope.chordCallbackHeader -> Continuation.write(List(c.callback)),
+          )
+        ) ++
         stamps.map(s => s"${JobEnvelope.stampPrefix}${s.name}" -> s.value) ++
         JobOptions.headers(options),
       None,
@@ -64,6 +73,10 @@ object JobEnvelope {
   val continuationHeader: String = "job-continuation"
   val onSuccessHeader: String = "job-on-success"
   val onErrorHeader: String = "job-on-error"
+  val chordIdHeader: String = "job-chord-id"
+  val chordIndexHeader: String = "job-chord-index"
+  val chordSizeHeader: String = "job-chord-size"
+  val chordCallbackHeader: String = "job-chord-callback"
 
   /** Reads a received message as a job; an absent field is a parse failure. */
   def read(envelope: Envelope[Array[Byte]]): Either[JobFailure, JobEnvelope] =
@@ -87,6 +100,12 @@ object JobEnvelope {
         headers.get(continuationHeader).fold(List.empty[Step])(Continuation.read),
         headers.get(onSuccessHeader).flatMap(Continuation.read(_).headOption),
         headers.get(onErrorHeader).flatMap(Continuation.read(_).headOption),
+        for {
+          id <- headers.get(chordIdHeader).filter(_.nonEmpty)
+          index <- headers.get(chordIndexHeader).flatMap(_.toIntOption)
+          size <- headers.get(chordSizeHeader).flatMap(_.toIntOption).filter(_ > 0)
+          callback <- headers.get(chordCallbackHeader).flatMap(Continuation.read(_).headOption)
+        } yield ChordRef(ChordId(id), index, size, callback),
       )
     }
 

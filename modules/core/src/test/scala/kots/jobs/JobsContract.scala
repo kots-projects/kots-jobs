@@ -69,6 +69,23 @@ private[jobs] final case class Rig(
   def chainWorker(extra: Registry[IO]): Worker[IO] =
     Worker.retrying(consumer, producer, extra, results)
 
+  def joiningWorker(extra: Registry[IO], barrier: Cache[IO, ChordId, ChordState]): Worker[IO] =
+    Worker.joining(consumer, producer, extra, results, barrier)
+
+  /** Waits until a handle is ready or the deadline passes. */
+  def awaitReady[B](result: JobResult[IO, B], within: FiniteDuration): IO[Boolean] =
+    IO.monotonic.flatMap { started =>
+      def loop: IO[Boolean] =
+        result.ready.flatMap {
+          case true => IO.pure(true)
+          case false =>
+            IO.monotonic.flatMap(now =>
+              if (now - started >= within) IO.pure(false) else IO.sleep(20.millis) *> loop
+            )
+        }
+      loop
+    }
+
   def capabilities: Capabilities = broker.capabilities
 
   /** A name no other case will use, so a shared store never collides. */
@@ -1228,6 +1245,155 @@ abstract class JobsContract extends CatsEffectSuite {
     assertEquals(Continuation.read(Continuation.write(steps))(1).args.map(_.toList), Some(List('x'.toByte)))
     assertEquals(Continuation.read(""), Nil)
     assertEquals(Continuation.read("not a continuation"), Nil)
+  }
+
+  /** The barrier a chord counts on. A bound tier may give its own. */
+  def barrier: IO[Cache[IO, ChordId, ChordState]] = MemCache.of[IO, ChordId, ChordState]
+
+  test("a group runs every member and reports what each produced") {
+    withRig { rig =>
+      val group = Group.of(double, List(1, 2, 3, 4))
+      for {
+        result <- rig.client.submit(group, 0)
+        _ <- rig.work(jobs = 4)
+        out <- result.outcomes
+        ready <- result.ready
+      } yield {
+        assertEquals(result.size, 4)
+        assertEquals(out, List(2, 4, 6, 8).map(n => Some(Right(n): Either[JobError, Int])))
+        assertEquals(ready, true)
+      }
+    }
+  }
+
+  test("a partially failing group reports each member on its own") {
+    withRig { rig =>
+      val choosy: Task[IO, Int, Int] =
+        Task.of(TaskName("choosy"), Codecs.number, Codecs.number)(n =>
+          if (n == 2) IO.raiseError[Int](new IllegalStateException("not two")) else IO.pure(n)
+        )
+      val all = registry.register(choosy)
+      val group = Group(
+        List(1, 2, 3).map(n =>
+          Signature
+            .of(choosy, n)
+            .withOptions(JobOptions.default.acknowledgingEarly.withMaxAttempts(1))
+        ),
+        choosy.result,
+      )
+      for {
+        result <- rig.client.submit(group, 0)
+        _ <- rig.workWith(rig.retryingWorker(all), jobs = 3)
+        out <- result.outcomes
+        ready <- result.ready
+      } yield {
+        assertEquals(out.map(_.map(_.isRight)), List(Some(true), Some(false), Some(true)))
+        assertEquals(out(1).flatMap(_.left.toOption).map(_.kind), Some("java.lang.IllegalStateException"))
+        assertEquals(ready, true)
+      }
+    }
+  }
+
+  test("a chord fires its callback once with every result in the group's order") {
+    withRig { rig =>
+      (Ref.of[IO, Int](0), barrier).tupled.flatMap { case (fired, counter) =>
+        val joinUp: Task[IO, List[Int], Int] =
+          Task.of(TaskName("join-up"), Wire.listOf(Codecs.number), Codecs.number)(values =>
+            fired.update(_ + 1).as(values.sum)
+          )
+        val all = registry.register(joinUp)
+        val chord = Group.of(double, List(1, 2, 3, 4)).andThen(Signature.of(joinUp))
+        for {
+          result <- rig.client.submit(chord, 0)
+          _ <- rig.workWith(rig.joiningWorker(all, counter), jobs = 5)
+          out <- result.poll
+          times <- fired.get
+        } yield {
+          assertEquals(out, Some(20))
+          assertEquals(times, 1, "the callback ran more than once")
+        }
+      }
+    }
+  }
+
+  test("a chord of many members completing at once still fires once") {
+    withRig { rig =>
+      (Ref.of[IO, Int](0), barrier).tupled.flatMap { case (fired, counter) =>
+        val members = 40
+        val joinUp: Task[IO, List[Int], Int] =
+          Task.of(TaskName("join-up"), Wire.listOf(Codecs.number), Codecs.number)(values =>
+            fired.update(_ + 1).as(values.length)
+          )
+        val all = registry.register(joinUp)
+        val chord = Group.of(double, List.range(1, members + 1)).andThen(Signature.of(joinUp))
+        val settings = WorkerSettings.default.withConcurrency(8)
+        for {
+          result <- rig.client.submit(chord, 0)
+          _ <- Worker
+            .joining(rig.consumer, rig.producer, all, rig.results, counter, settings)
+            .serve
+            .use(_ => rig.awaitReady(result, within = 30.seconds))
+          out <- result.poll
+          times <- fired.get
+        } yield {
+          assertEquals(out, Some(members))
+          assertEquals(times, 1, "a concurrent group fired its callback more than once")
+        }
+      }
+    }
+  }
+
+  test("a chord whose members produce nothing new does not fire twice") {
+    withRig { rig =>
+      barrier.flatMap { counter =>
+        val chord = ChordRef(ChordId("once"), 0, 1, Step(JobId("cb"), TaskName("t"), None, ContentType.default))
+        for {
+          first <- Barrier.arrive(counter, chord, "a".getBytes("UTF-8"))
+          second <- Barrier.arrive(counter, chord, "a".getBytes("UTF-8"))
+        } yield {
+          assertEquals(first.map(_.length), Some(1))
+          assertEquals(second, None, "the barrier completed a second time")
+        }
+      }
+    }
+  }
+
+  test("chunks gives each batch of arguments its own job") {
+    withRig { rig =>
+      val total: Task[IO, List[Int], Int] =
+        Task.of(TaskName("total"), Wire.listOf(Codecs.number), Codecs.number)(values =>
+          IO.pure(values.sum)
+        )
+      val all = registry.register(total)
+      val group = Group.chunks(total, List(1, 2, 3, 4, 5), size = 2)
+      for {
+        result <- rig.client.submit(group, Nil)
+        _ <- rig.workWith(rig.workerFor(all), jobs = 3)
+        out <- result.outcomes
+      } yield {
+        assertEquals(result.size, 3)
+        assertEquals(out.flatMap(_.flatMap(_.toOption)), List(3, 7, 5))
+      }
+    }
+  }
+
+  test("a group of one task over many arguments is a map over them") {
+    withRig { rig =>
+      for {
+        result <- rig.client.submit(Group.of(shout, List("a", "b", "c")), "")
+        _ <- rig.workWith(rig.workerFor(registry.register(shout)), jobs = 3)
+        out <- result.outcomes
+      } yield assertEquals(out.flatMap(_.flatMap(_.toOption)), List("A", "B", "C"))
+    }
+  }
+
+  test("a group's barrier round-trips through a text store") {
+    val state = ChordState(3, Map(0 -> "a".getBytes("UTF-8"), 2 -> "c".getBytes("UTF-8")))
+    val read = JobCodecs.chordState.decode(JobCodecs.chordState.encode(state))
+    assertEquals(read.map(_.expected), Right(3))
+    assertEquals(read.map(_.produced.keySet), Right(Set(0, 2)))
+    assertEquals(read.map(_.inOrder.map(new String(_, "UTF-8"))), Right(List("a", "c")))
+    assert(JobCodecs.chordState.decode("not a barrier").isLeft)
   }
 
   test("a drained destination hands out nothing and reports no depth") {
