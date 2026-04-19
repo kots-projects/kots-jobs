@@ -4,6 +4,7 @@ import cats.effect.IO
 import cats.effect.kernel.{Ref, Resource}
 import cats.syntax.all._
 import kots.cache.Cache
+import kots.cache.mem.MemCache
 import kots.messaging._
 import munit.CatsEffectSuite
 
@@ -714,6 +715,176 @@ abstract class JobsContract extends CatsEffectSuite {
         ended - started >= 60.millis,
         s"four jobs at forty a second took only ${ended - started}",
       )
+    }
+  }
+
+  /** The revocation stores. A bound tier may give its own. */
+  def revocations: IO[Revocations[IO]] =
+    (
+      MemCache.of[IO, JobId, Revocation],
+      MemCache.of[IO, Stamp, Revocation],
+    ).mapN(Revocations(_, _))
+
+  test("a revoked job is recorded revoked and never runs") {
+    withRig { rig =>
+      (Ref.of[IO, Boolean](false), revocations).tupled.flatMap { case (ran, revoked) =>
+        val watched: Task[IO, String, String] =
+          Task.of(TaskName("watched"), Codecs.text, Codecs.text)(value => ran.set(true).as(value))
+        for {
+          result <- rig.client.submit(watched, "one")
+          _ <- revoked.revoke(result.id)
+          worker <- Worker.overseen(rig.consumer, registry.register(watched), rig.results, revoked)
+          _ <- worker.step
+          state <- result.state
+          executed <- ran.get
+          depth <- rig.admin.depth(destination)
+        } yield {
+          assertEquals(state, JobState.Revoked)
+          assertEquals(executed, false)
+          assertEquals(depth.getOrElse(0L), 0L)
+        }
+      }
+    }
+  }
+
+  test("a job whose revocation was lifted runs as usual") {
+    withRig { rig =>
+      revocations.flatMap { revoked =>
+        for {
+          result <- rig.client.submit(echo, "one")
+          _ <- revoked.revoke(result.id)
+          _ <- revoked.restore(result.id)
+          worker <- Worker.overseen(rig.consumer, registry, rig.results, revoked)
+          _ <- worker.step
+          out <- result.poll
+        } yield assertEquals(out, Some("one"))
+      }
+    }
+  }
+
+  test("a running job told to stop is stopped and recorded revoked") {
+    withRig { rig =>
+      (Ref.of[IO, Boolean](false), revocations).tupled.flatMap { case (cleaned, revoked) =>
+        val endless: Task[IO, String, String] =
+          Task.of(TaskName("endless"), Codecs.text, Codecs.text)(value =>
+            IO.sleep(1.hour).as(value).onCancel(cleaned.set(true))
+          )
+        for {
+          result <- rig.client.submit(endless, "one")
+          worker <- Worker.overseen(rig.consumer, registry.register(endless), rig.results, revoked)
+          running <- worker.step.start
+          _ <- IO.sleep(60.millis)
+          active <- worker.state.traverse(_.active)
+          stopped <- worker.state.traverse(_.terminate(result.id))
+          _ <- running.join
+          state <- result.state
+          tidied <- cleaned.get
+          idle <- worker.state.traverse(_.active)
+        } yield {
+          assertEquals(active.map(_.map(_.id)), Some(List(result.id)))
+          assertEquals(stopped, Some(true))
+          assertEquals(state, JobState.Revoked)
+          assertEquals(tidied, true)
+          assertEquals(idle, Some(Nil))
+        }
+      }
+    }
+  }
+
+  test("terminating a job no worker is holding says so") {
+    withRig { rig =>
+      revocations.flatMap { revoked =>
+        Worker
+          .overseen(rig.consumer, registry, rig.results, revoked)
+          .flatMap(_.state.traverse(_.terminate(JobId("elsewhere"))))
+          .map(stopped => assertEquals(stopped, Some(false)))
+      }
+    }
+  }
+
+  test("one stamp revokes every job that carries it") {
+    withRig { rig =>
+      (Ref.of[IO, Int](0), revocations).tupled.flatMap { case (ran, revoked) =>
+        val counted: Task[IO, String, String] =
+          Task.of(TaskName("counted"), Codecs.text, Codecs.text)(value =>
+            ran.update(_ + 1).as(value)
+          )
+        val all = registry.register(counted)
+        val stamp = Stamp("group", "g-1")
+        val branch = List("a", "b", "c").map(value =>
+          JobEnvelope(JobId(s"stamped-$value"), counted.name, Codecs.text.encode(value))
+            .stamped(stamp)
+        )
+        val loose = JobEnvelope(JobId("loose"), counted.name, Codecs.text.encode("d"))
+        for {
+          _ <- branch.traverse_(job => rig.producer.send(job.message))
+          _ <- rig.producer.send(loose.message)
+          _ <- revoked.revokeStamped(stamp)
+          worker <- Worker.overseen(rig.consumer, all, rig.results, revoked)
+          _ <- worker.drain
+          executed <- ran.get
+          stampedStates <- branch.traverse(job => Results.state(rig.results, job.id))
+          looseState <- Results.state(rig.results, loose.id)
+        } yield {
+          assertEquals(executed, 1)
+          assertEquals(stampedStates, List.fill(3)(JobState.Revoked: JobState))
+          assertEquals(looseState, JobState.Success)
+        }
+      }
+    }
+  }
+
+  test("a stamp with another value revokes nothing") {
+    withRig { rig =>
+      revocations.flatMap { revoked =>
+        val job = JobEnvelope(JobId("stamped"), echo.name, Codecs.text.encode("one"))
+          .stamped(Stamp("group", "g-1"))
+        for {
+          _ <- rig.producer.send(job.message)
+          _ <- revoked.revokeStamped(Stamp("group", "g-2"))
+          worker <- Worker.overseen(rig.consumer, registry, rig.results, revoked)
+          _ <- worker.step
+          state <- Results.state(rig.results, job.id)
+        } yield assertEquals(state, JobState.Success)
+      }
+    }
+  }
+
+  test("a stamp survives the journey to the worker") {
+    val stamp = Stamp("group", "g-1")
+    val job = JobEnvelope(JobId("j"), TaskName("t"), Codecs.text.encode("x")).stamped(stamp)
+    val read = JobEnvelope.read(Envelope(MessageId("m"), job.message, 1))
+    assertEquals(read.map(_.stamps), Right(Set(stamp)))
+  }
+
+  test("a worker states what it has done and holds nothing when idle") {
+    withRig { rig =>
+      revocations.flatMap { revoked =>
+        for {
+          worker <- Worker.overseen(rig.consumer, registry, rig.results, revoked)
+          _ <- rig.client.submit(echo, "one")
+          _ <- rig.client.submit(echo, "two")
+          _ <- rig.client.submit(secretive, "three", JobOptions.default.acknowledgingEarly)
+          _ <- worker.drain
+          counts <- worker.state.traverse(_.counts)
+          active <- worker.state.traverse(_.active)
+          reserved <- worker.state.traverse(_.reserved)
+          scheduled <- worker.state.traverse(_.scheduled)
+        } yield {
+          assertEquals(counts.map(_.received), Some(3L))
+          assertEquals(counts.map(_.succeeded), Some(2L))
+          assertEquals(counts.map(_.failed), Some(1L))
+          assertEquals(active, Some(Nil))
+          assertEquals(reserved, Some(Nil))
+          assertEquals(scheduled, Some(Nil))
+        }
+      }
+    }
+  }
+
+  test("a worker names the tasks it can run") {
+    withRig { rig =>
+      IO(assertEquals(rig.registry.names, Set(echo.name, double.name, secretive.name)))
     }
   }
 
