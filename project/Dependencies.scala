@@ -16,6 +16,12 @@ object Dependencies {
   val cacheRedis = "kots.cache" %% "kots-cache-redis" % siblingVersion
   val messagingAmqp = "kots.messaging" %% "kots-messaging-amqp" % siblingVersion
 
+  val http4sVersion = "0.23.30"
+  val http4sServer = "org.http4s" %% "http4s-ember-server" % http4sVersion
+  val http4sDsl = "org.http4s" %% "http4s-dsl" % http4sVersion
+  val http4sClient = "org.http4s" %% "http4s-ember-client" % http4sVersion % Test
+  val circeCore = "io.circe" %% "circe-core" % "0.14.16"
+
   val prometheusCore = "io.prometheus" % "prometheus-metrics-core" % "1.9.0"
   val prometheusHttpServer =
     "io.prometheus" % "prometheus-metrics-exporter-httpserver" % "1.9.0"
