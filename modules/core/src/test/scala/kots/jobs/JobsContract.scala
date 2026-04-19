@@ -66,6 +66,9 @@ private[jobs] final case class Rig(
   def retryingWorker(extra: Registry[IO]): Worker[IO] =
     Worker.retrying(consumer, producer, extra, results)
 
+  def chainWorker(extra: Registry[IO]): Worker[IO] =
+    Worker.retrying(consumer, producer, extra, results)
+
   def capabilities: Capabilities = broker.capabilities
 
   /** A name no other case will use, so a shared store never collides. */
@@ -1067,6 +1070,164 @@ abstract class JobsContract extends CatsEffectSuite {
         }
       }
     }
+  }
+
+  private val shout: Task[IO, String, String] =
+    Task.of(TaskName("shout"), Codecs.text, Codecs.text)(value => IO.pure(value.toUpperCase))
+
+  private val measure: Task[IO, String, Int] =
+    Task.of(TaskName("measure"), Codecs.text, Codecs.number)(value => IO.pure(value.length))
+
+  test("a chain runs each step in order and the handle gives the last result") {
+    withRig { rig =>
+      val all = registry.register(shout).register(measure)
+      val chain = Signature.of(echo).andThen(Signature.of(shout)).andThen(Signature.of(measure))
+      for {
+        result <- rig.client.submit(chain, "abcd")
+        _ <- rig.workWith(rig.chainWorker(all), jobs = 3)
+        out <- result.poll
+      } yield assertEquals(out, Some(4))
+    }
+  }
+
+  test("a chain gives every step its identity before the first one runs") {
+    withRig { rig =>
+      val chain = Signature.of(echo).andThen(Signature.of(shout))
+      for {
+        result <- rig.client.submit(chain, "one")
+        before <- result.state
+        _ <- rig.workWith(rig.chainWorker(registry.register(shout)), jobs = 2)
+        out <- result.poll
+      } yield {
+        assertEquals(before, JobState.Pending)
+        assertEquals(out, Some("ONE"))
+      }
+    }
+  }
+
+  test("a bound step ignores what the step before it produced") {
+    withRig { rig =>
+      val all = registry.register(shout)
+      val chain = Signature.of(echo).andThen(Signature.of(shout, "fixed"))
+      for {
+        result <- rig.client.submit(chain, "ignored")
+        _ <- rig.workWith(rig.chainWorker(all), jobs = 2)
+        out <- result.poll
+      } yield assertEquals(out, Some("FIXED"))
+    }
+  }
+
+  test("a chain that fails stops and records the error against what is left") {
+    withRig { rig =>
+      val all = registry.register(shout)
+      val chain = Signature
+        .of(secretive)
+        .withOptions(JobOptions.default.acknowledgingEarly.withMaxAttempts(1))
+        .andThen(Signature.of(shout))
+      for {
+        result <- rig.client.submit(chain, "one")
+        _ <- rig.workWith(rig.chainWorker(all))
+        held <- rig.recordOf(result.id)
+        ran <- rig.step
+      } yield {
+        assertEquals(held.map(_.state), Some(JobState.Failure))
+        assertEquals(held.flatMap(_.error).map(_.kind), Some("java.lang.IllegalStateException"))
+        assertEquals(ran, None, "a step after a failure was still run")
+      }
+    }
+  }
+
+  test("a chain survives the worker that started it") {
+    withRig { rig =>
+      val all = registry.register(shout)
+      val chain = Signature.of(echo).andThen(Signature.of(shout))
+      for {
+        result <- rig.client.submit(chain, "one")
+        _ <- rig.workWith(rig.chainWorker(all))
+        _ <- rig.workWith(rig.chainWorker(all))
+        out <- result.poll
+      } yield assertEquals(out, Some("ONE"))
+    }
+  }
+
+  test("a success callback is given what the job produced") {
+    withRig { rig =>
+      Ref.of[IO, Option[String]](None).flatMap { seen =>
+        val watcher: Task[IO, String, String] =
+          Task.of(TaskName("watcher"), Codecs.text, Codecs.text)(value =>
+            seen.set(Some(value)).as(value)
+          )
+        val all = registry.register(watcher)
+        val id = rig.id("with-callback")
+        val job = JobEnvelope(
+          id,
+          echo.name,
+          Codecs.text.encode("one"),
+          JobOptions.default,
+          1,
+          None,
+          Set.empty,
+          echo.contentType,
+          Nil,
+          Some(Step(rig.id("callback"), watcher.name, None, watcher.contentType)),
+        )
+        for {
+          _ <- rig.producer.send(job.message)
+          _ <- rig.workWith(rig.chainWorker(all), jobs = 2)
+          got <- seen.get
+        } yield assertEquals(got, Some("one"))
+      }
+    }
+  }
+
+  test("an error callback is given the failure and the success one is not run") {
+    withRig { rig =>
+      (Ref.of[IO, Option[JobError]](None), Ref.of[IO, Boolean](false)).tupled.flatMap {
+        case (seen, good) =>
+          val onError: Task[IO, JobError, String] =
+            Task.of(TaskName("on-error"), Wire.jobError, Codecs.text)(error =>
+              seen.set(Some(error)).as(error.kind)
+            )
+          val onGood: Task[IO, String, String] =
+            Task.of(TaskName("on-good"), Codecs.text, Codecs.text)(value =>
+              good.set(true).as(value)
+            )
+          val all = registry.register(onError).register(onGood)
+          val job = JobEnvelope(
+            rig.id("watched"),
+            secretive.name,
+            Codecs.text.encode("one"),
+            JobOptions.default.acknowledgingEarly.withMaxAttempts(1),
+            1,
+            None,
+            Set.empty,
+            secretive.contentType,
+            Nil,
+            Some(Step(rig.id("good"), onGood.name, None, onGood.contentType)),
+            Some(Step(rig.id("bad"), onError.name, None, onError.contentType)),
+          )
+          for {
+            _ <- rig.producer.send(job.message)
+            _ <- rig.workWith(rig.chainWorker(all), jobs = 2)
+            failure <- seen.get
+            ranGood <- good.get
+          } yield {
+            assertEquals(failure.map(_.kind), Some("java.lang.IllegalStateException"))
+            assertEquals(ranGood, false, "the success callback ran for a failed job")
+          }
+      }
+    }
+  }
+
+  test("a continuation survives the journey and an unreadable one carries nothing") {
+    val steps = List(
+      Step(JobId("a"), TaskName("one"), None, ContentType.text),
+      Step(JobId("b"), TaskName("two"), Some("x".getBytes("UTF-8")), ContentType.json),
+    )
+    assertEquals(Continuation.read(Continuation.write(steps)).map(_.id), steps.map(_.id))
+    assertEquals(Continuation.read(Continuation.write(steps))(1).args.map(_.toList), Some(List('x'.toByte)))
+    assertEquals(Continuation.read(""), Nil)
+    assertEquals(Continuation.read("not a continuation"), Nil)
   }
 
   test("a drained destination hands out nothing and reports no depth") {

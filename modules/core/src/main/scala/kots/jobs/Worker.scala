@@ -98,6 +98,7 @@ final class Worker[F[_]] private (
         produced <- watched(job, bounded(job, running))
         _ <- write(job, JobRecord.succeeded(job.id, job.task, job.attempt, produced))
         _ <- state.traverse_(_.finish(job, JobState.Success))
+        _ <- carryOn(job, produced)
       } yield Settlement.Done: Settlement
 
     work.handleErrorWith {
@@ -138,11 +139,62 @@ final class Worker[F[_]] private (
           _ <- state.traverse_(_.finish(job, JobState.Retry))
         } yield Settlement.Done: Settlement
       case _ =>
-        write(job, JobRecord.failed(job.id, job.task, job.attempt, JobError.of(error))) *>
+        val failure = JobError.of(error)
+        write(job, JobRecord.failed(job.id, job.task, job.attempt, failure)) *>
+          stop(job, failure) *>
           state.traverse_(_.finish(job, JobState.Failure)) *>
           F.raiseError[Settlement](error)
     }
   }
+
+  /** Publishes what should run now that this job has produced a result. */
+  private def carryOn(job: JobEnvelope, produced: Array[Byte]): F[Unit] =
+    republish.traverse_ { producer =>
+      val next = job.continuation match {
+        case step :: rest =>
+          List(
+            JobEnvelope(
+              step.id,
+              step.task,
+              step.argsGiven(produced),
+              job.options,
+              1,
+              None,
+              job.stamps,
+              step.contentType,
+              rest,
+              job.onSuccess,
+              job.onError,
+            )
+          )
+        case Nil => Nil
+      }
+      val watching = job.onSuccess.map(step =>
+        JobEnvelope(step.id, step.task, step.argsGiven(produced), job.options, 1, None, job.stamps, step.contentType)
+      )
+      (next ++ watching.toList).traverse_(envelope => producer.send(envelope.message))
+    }
+
+  /** Tells the rest of a composition that it will not be run. */
+  private def stop(job: JobEnvelope, failure: JobError): F[Unit] =
+    job.continuation.traverse_(step =>
+      write(job, JobRecord.failed(step.id, step.task, 1, failure))
+    ) *>
+      republish.traverse_ { producer =>
+        job.onError.traverse_ { step =>
+          val envelope = JobEnvelope(
+            step.id,
+            step.task,
+            step.args.getOrElse(Wire.jobError.encode(failure)),
+            job.options,
+            1,
+            None,
+            job.stamps,
+            step.contentType,
+          )
+          producer.send(envelope.message).void
+        }
+      }
 
   /** The soft limit lets a job clean up; the hard one stops it outright. */
   private def bounded(job: JobEnvelope, work: F[Array[Byte]]): F[Array[Byte]] = {
