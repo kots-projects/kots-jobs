@@ -50,8 +50,7 @@ final class Worker[F[_]] private (
       case true => F.realTimeInstant.flatMap(now => events.emit(event(now)))
     }
 
-  private val handling: Handling =
-    settings.lease.fold(Worker.handling)(lease => Worker.handling.renewingEvery(lease / 2))
+  private val handling: Handling = Worker.handling
 
   /** Takes one job if there is one, runs it and settles it as it asked. */
   def step: F[Option[Envelope[Array[Byte]]]] =
@@ -95,9 +94,29 @@ final class Worker[F[_]] private (
 
   private def settle(delivery: Delivery[F, Array[Byte]]): F[Envelope[Array[Byte]]] = {
     val late = JobEnvelope.read(delivery.envelope).fold(_ => true, _.options.acksLate)
-    if (late) Semantics.settleWith(delivery, handling)(handle)
+    if (late) holding(delivery)(Semantics.settleWith(delivery, handling)(handle))
     else delivery.ack *> handle(delivery.envelope).attempt.as(delivery.envelope)
   }
+
+  /** Renews the hold while the job runs. A hold that can no longer be renewed
+    * cancels the job rather than letting it report work nobody will take
+    * (R-33). */
+  private def holding(delivery: Delivery[F, Array[Byte]])(
+    work: F[Envelope[Array[Byte]]]
+  ): F[Envelope[Array[Byte]]] =
+    settings.lease match {
+      case None => work
+      case Some(lease) =>
+        val renewing: F[Throwable] =
+          (F.sleep(lease / 2) *> delivery.extend(lease)).foreverM[Unit].attempt.map {
+            case Left(failure) => failure
+            case Right(_) => LeaseLost(delivery.envelope.id.value)
+          }
+        F.race(work, renewing).flatMap {
+          case Left(envelope) => F.pure(envelope)
+          case Right(_) => F.raiseError[Envelope[Array[Byte]]](LeaseLost(delivery.envelope.id.value))
+        }
+    }
 
   /** Resolves one received message, runs it and records its outcome. */
   def handle(envelope: Envelope[Array[Byte]]): F[Settlement] =
