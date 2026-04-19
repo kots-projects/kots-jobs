@@ -1779,6 +1779,230 @@ abstract class JobsContract extends CatsEffectSuite {
     assert(ControlCodec.command.decode("invented".getBytes("UTF-8")).isLeft)
   }
 
+  test("a worker tells the feed about everything a job goes through") {
+    withRig { rig =>
+      Ref.of[IO, List[JobEvent]](Nil).flatMap { seen =>
+        val feed = Events.held(seen)
+        for {
+          revoked <- revocations
+          adjustable <- Adjustable.create[IO](2)
+          worker <- Worker.managed(
+            rig.consumer,
+            rig.producer,
+            registry,
+            rig.results,
+            revoked,
+            adjustable,
+            None,
+            feed,
+            "alpha",
+            WorkerSettings.default,
+          )
+          _ <- rig.client.telling(feed).submit(echo, "one")
+          _ <- rig.workWith(worker)
+          events <- seen.get
+        } yield {
+          val kinds = events.map(_.getClass.getSimpleName)
+          assert(kinds.contains("Sent"), s"no sent event in $kinds")
+          assert(kinds.contains("Received"), s"no received event in $kinds")
+          assert(kinds.contains("Started"), s"no started event in $kinds")
+          assert(kinds.contains("Succeeded"), s"no succeeded event in $kinds")
+        }
+      }
+    }
+  }
+
+  test("a failing job and a revoked one each tell the feed their own event") {
+    withRig { rig =>
+      Ref.of[IO, List[JobEvent]](Nil).flatMap { seen =>
+        val feed = Events.held(seen)
+        for {
+          revoked <- revocations
+          adjustable <- Adjustable.create[IO](2)
+          worker <- Worker.managed(
+            rig.consumer,
+            rig.producer,
+            registry,
+            rig.results,
+            revoked,
+            adjustable,
+            None,
+            feed,
+            "alpha",
+            WorkerSettings.default,
+          )
+          failing <- rig.client.submit(
+            secretive,
+            "one",
+            JobOptions.default.acknowledgingEarly.withMaxAttempts(1),
+          )
+          _ <- rig.workWith(worker)
+          good <- rig.client.submit(echo, "two")
+          _ <- revoked.revoke(good.id)
+          _ <- rig.workWith(worker)
+          events <- seen.get
+        } yield {
+          val kinds = events.map(_.getClass.getSimpleName)
+          assert(kinds.contains("Failed"), s"no failed event in $kinds")
+          assert(kinds.contains("Revoked"), s"no revoked event in $kinds")
+          assertEquals(failing.id.value.isEmpty, false)
+        }
+      }
+    }
+  }
+
+  test("no event carries anything a job was given") {
+    withRig { rig =>
+      Ref.of[IO, List[JobEvent]](Nil).flatMap { seen =>
+        val feed = Events.held(seen)
+        val secret = "a-very-secret-argument"
+        for {
+          revoked <- revocations
+          adjustable <- Adjustable.create[IO](2)
+          worker <- Worker.managed(
+            rig.consumer,
+            rig.producer,
+            registry,
+            rig.results,
+            revoked,
+            adjustable,
+            None,
+            feed,
+            "alpha",
+            WorkerSettings.default,
+          )
+          _ <- rig.client.telling(feed).submit(echo, secret)
+          _ <- rig.workWith(worker)
+          events <- seen.get
+        } yield {
+          val written = events.map(EventCodec.write).mkString(" ")
+          assert(!written.contains(secret), "an event carried the job's argument")
+          assert(events.nonEmpty, "nothing was told to the feed")
+        }
+      }
+    }
+  }
+
+  test("a worker told to stay quiet says nothing") {
+    withRig { rig =>
+      Ref.of[IO, List[JobEvent]](Nil).flatMap { seen =>
+        val feed = Events.held(seen)
+        for {
+          revoked <- revocations
+          adjustable <- Adjustable.create[IO](2)
+          _ <- adjustable.enableEvents(false)
+          worker <- Worker.managed(
+            rig.consumer,
+            rig.producer,
+            registry,
+            rig.results,
+            revoked,
+            adjustable,
+            None,
+            feed,
+            "alpha",
+            WorkerSettings.default,
+          )
+          _ <- rig.client.submit(echo, "one")
+          _ <- rig.workWith(worker)
+          events <- seen.get
+        } yield assertEquals(events, Nil, "a quiet worker still told the feed")
+      }
+    }
+  }
+
+  test("a monitor built on the feed alone agrees with inspection") {
+    withRig { rig =>
+      val feedAt = Destination(s"${rig.destination.name}-events")
+      for {
+        _ <- rig.admin.declare(feedAt)
+        out <- (rig.broker.producer(feedAt), rig.broker.consumer(feedAt, settings)).tupled.use {
+          case (producer, consumer) =>
+            val feed = Events.publishing[IO](producer)
+            for {
+              revoked <- revocations
+              adjustable <- Adjustable.create[IO](2)
+              worker <- Worker.managed(
+                rig.consumer,
+                rig.producer,
+                registry,
+                rig.results,
+                revoked,
+                adjustable,
+                None,
+                feed,
+                "alpha",
+                WorkerSettings.default,
+              )
+              result <- rig.client.telling(feed).submit(echo, "one")
+              _ <- rig.workWith(worker)
+              monitor <- Monitor.create[IO]
+              read <- monitor.drain(consumer).iterateUntil(_ > 0)
+              snapshot <- monitor.snapshot
+              state <- result.state
+              counts <- worker.state.traverse(_.counts)
+            } yield {
+              assert(read > 0, "the monitor read no events")
+              assertEquals(snapshot.stateOf(result.id), state)
+              assertEquals(snapshot.counts.received, counts.map(_.received).getOrElse(0L))
+              assertEquals(snapshot.counts.succeeded, counts.map(_.succeeded).getOrElse(0L))
+            }
+        }
+        _ <- rig.admin.delete(feedAt).attempt
+      } yield out
+    }
+  }
+
+  test("a monitor knows which workers are present from their events alone") {
+    Monitor.create[IO].flatMap { monitor =>
+      val at = Instant.parse("2026-01-01T00:00:00Z")
+      for {
+        _ <- monitor.apply(JobEvent.WorkerOnline("one", at))
+        _ <- monitor.apply(JobEvent.WorkerOnline("two", at))
+        _ <- monitor.apply(JobEvent.WorkerHeartbeat("one", at.plusSeconds(1)))
+        _ <- monitor.apply(JobEvent.WorkerOffline("two", at.plusSeconds(2)))
+        snapshot <- monitor.snapshot
+      } yield assertEquals(snapshot.workersPresent, List("one"))
+    }
+  }
+
+  test("a monitor never moves a job's state backwards") {
+    Monitor.create[IO].flatMap { monitor =>
+      val at = Instant.parse("2026-01-01T00:00:00Z")
+      val id = JobId("j")
+      val task = TaskName("t")
+      for {
+        _ <- monitor.apply(JobEvent.Succeeded(id, task, "one", at, 5L))
+        _ <- monitor.apply(JobEvent.Started(id, task, "one", at.plusSeconds(1)))
+        snapshot <- monitor.snapshot
+      } yield assertEquals(snapshot.stateOf(id), JobState.Success)
+    }
+  }
+
+  test("every event survives the journey and nonsense is refused") {
+    val at = Instant.ofEpochMilli(1700000000000L)
+    val id = JobId("j:1")
+    val task = TaskName("t:1")
+    val events = List[JobEvent](
+      JobEvent.Sent(id, task, at),
+      JobEvent.Received(id, task, "w:1", at),
+      JobEvent.Started(id, task, "w:1", at),
+      JobEvent.Succeeded(id, task, "w:1", at, 12L),
+      JobEvent.Failed(id, task, "w:1", at, "java.lang.Exception"),
+      JobEvent.Retried(id, task, "w:1", at, 2),
+      JobEvent.Revoked(id, task, "w:1", at),
+      JobEvent.Rejected(id, task, "w:1", at, "java.lang.Exception"),
+      JobEvent.WorkerOnline("w:1", at),
+      JobEvent.WorkerHeartbeat("w:1", at),
+      JobEvent.WorkerOffline("w:1", at),
+    )
+    events.foreach(event =>
+      assertEquals(EventCodec.event.decode(EventCodec.event.encode(event)), Right(event))
+    )
+    assert(EventCodec.parse("invented").isEmpty)
+    assert(EventCodec.parse("sent:notatime:a:b::").isEmpty)
+  }
+
   test("a drained destination hands out nothing and reports no depth") {
     withRig { rig =>
       for {
