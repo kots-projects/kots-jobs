@@ -1,7 +1,12 @@
 package kots.jobs
 
 /** Why a job ended badly, without quoting anything it was given. */
-final case class JobError(kind: String, description: String)
+final case class JobError(
+  kind: String,
+  description: String,
+  trace: Option[String] = None,
+  expected: Boolean = false,
+)
 
 object JobError {
 
@@ -10,6 +15,14 @@ object JobError {
     JobError(
       error.getClass.getName,
       Option(error.getMessage).getOrElse(error.getClass.getSimpleName),
+      None,
+    )
+
+  /** The same, with the worker's stack. Discloses where the worker's code
+    * lives, so a deployment asks for it rather than getting it. */
+  def withTrace(error: Throwable, frames: Int): JobError =
+    of(error).copy(trace =
+      Some(error.getStackTrace.take(frames max 1).map(_.toString).mkString("\n"))
     )
 }
 
