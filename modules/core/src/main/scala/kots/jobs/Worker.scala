@@ -87,9 +87,17 @@ final class Worker[F[_]] private (
 
       Resource
         .make(List.fill(settings.concurrency max 1)(loop).traverse(F.start))(fibers =>
-          running.set(false) *> fibers.traverse_(_.join.void)
+          running.set(false) *> drain(fibers)
         )
         .void
+    }
+
+  /** Waits for what is in flight, and cancels it if it takes too long. */
+  private def drain(fibers: List[cats.effect.kernel.Fiber[F, Throwable, Unit]]): F[Unit] = {
+    val waiting = fibers.traverse_(_.join.void)
+    settings.drainWithin.fold(waiting)(limit =>
+      F.timeoutTo(waiting, limit, fibers.traverse_(_.cancel))
+    )
     }
 
   private def settle(delivery: Delivery[F, Array[Byte]]): F[Envelope[Array[Byte]]] = {
@@ -114,7 +122,13 @@ final class Worker[F[_]] private (
           }
         F.race(work, renewing).flatMap {
           case Left(envelope) => F.pure(envelope)
-          case Right(_) => F.raiseError[Envelope[Array[Byte]]](LeaseLost(delivery.envelope.id.value))
+          case Right(_) =>
+            val lost = LeaseLost(delivery.envelope.id.value)
+            val refuses = JobEnvelope
+              .read(delivery.envelope)
+              .fold(_ => false, _.options.rejectOnWorkerLost)
+            if (refuses) delivery.deadLetter.attempt *> F.raiseError[Envelope[Array[Byte]]](lost)
+            else F.raiseError[Envelope[Array[Byte]]](lost)
         }
     }
 
@@ -140,11 +154,20 @@ final class Worker[F[_]] private (
   private def decide(job: JobEnvelope): F[Settlement] =
     F.realTime.flatMap { now =>
       if (job.expired(now)) revoke(job)
+      else if (job.early(now)) later(job)
       else
         revocations.fold(F.pure(Option.empty[Revocation]))(_.of(job)).flatMap {
           case Some(_) => revoke(job)
           case None => attempt(job)
         }
+    }
+
+  /** A job that may not start yet is offered again at the moment it may. */
+  private def later(job: JobEnvelope): F[Settlement] =
+    (republish, job.options.notBefore) match {
+      case (Some(producer), Some(moment)) =>
+        F.realTime.flatMap(now => producer.sendAfter(job.message, moment - now)).as(Settlement.Done: Settlement)
+      case _ => F.pure(Settlement.Release: Settlement)
     }
 
   private def revoke(job: JobEnvelope): F[Settlement] =
@@ -178,11 +201,13 @@ final class Worker[F[_]] private (
     work.handleErrorWith {
       case failure: JobFailure =>
         say(JobEvent.Rejected(job.id, job.task, name, _, failure.getClass.getName)) *>
-          write(job, JobRecord.rejected(job.id, job.task, job.attempt, JobError.of(failure))) *>
+          write(job, JobRecord.rejected(job.id, job.task, job.attempt, described(failure))) *>
           state.traverse_(_.finish(job, JobState.Rejected)) *>
           F.raiseError[Settlement](failure)
       case _: JobRevoked =>
         revoke(job)
+      case asked: JobRetryAsked =>
+        again(job, asked.cause.getOrElse(asked), asked.after.orElse(job.options.retryAfter), insisted = true)
       case error => failed(job, error)
     }
   }
@@ -200,28 +225,45 @@ final class Worker[F[_]] private (
         }
     }
 
-  /** A failure that may be tried again is re-offered; the last one stands. */
-  private def failed(job: JobEnvelope, error: Throwable): F[Settlement] = {
-    val retryable = registry.lookup(job.task).forall(_.retryable(error))
-    (republish, retryable && job.mayRetry) match {
+  /** A failure the task states is worth another attempt is re-offered. */
+  private def failed(job: JobEnvelope, error: Throwable): F[Settlement] =
+    again(job, error, job.options.retryAfter, insisted = registry.lookup(job.task).forall(_.retryable(error)))
+
+  /** Offers the job again where it may be, and finally fails it where not. */
+  private def again(
+    job: JobEnvelope,
+    error: Throwable,
+    delayed: Option[FiniteDuration],
+    insisted: Boolean,
+  ): F[Settlement] =
+    (republish, insisted && job.mayRetry) match {
       case (Some(producer), true) =>
         for {
           _ <- write(job, JobRecord.at(job.id, job.task, JobState.Retry, job.attempt))
-          delay <- job.options.retryAfter.fold(
-            JobOptions.retryBackoff.next[F](job.attempt)(F, entropy)
-          )(F.pure)
+          delay <- delayed.fold(JobOptions.retryBackoff.next[F](job.attempt)(F, entropy))(F.pure)
           _ <- producer.sendAfter(job.nextAttempt.message, delay)
           _ <- say(JobEvent.Retried(job.id, job.task, name, _, job.attempt))
           _ <- state.traverse_(_.finish(job, JobState.Retry))
         } yield Settlement.Done: Settlement
       case _ =>
-        val failure = JobError.of(error)
+        val failure = described(error, Some(job.task))
+        val timedOut = error.isInstanceOf[SoftTimeLimitExceeded] || error.isInstanceOf[TimeLimitExceeded]
+        val kept =
+          if (timedOut) job.options.acksOnTimeout else job.options.acksOnFailure
         say(JobEvent.Failed(job.id, job.task, name, _, failure.kind)) *>
           write(job, JobRecord.failed(job.id, job.task, job.attempt, failure)) *>
           stop(job, failure) *>
           state.traverse_(_.finish(job, JobState.Failure)) *>
-          F.raiseError[Settlement](error)
+          (if (kept) F.pure(Settlement.Drop: Settlement) else F.raiseError[Settlement](error))
     }
+
+  /** A failure as it will be recorded, with the worker's stack where asked. */
+  private def described(error: Throwable): JobError = described(error, None)
+
+  private def described(error: Throwable, task: Option[TaskName]): JobError = {
+    val base = settings.traceFrames.fold(JobError.of(error))(JobError.withTrace(error, _))
+    val foreseen = task.flatMap(registry.lookup).exists(_.expected(error))
+    base.copy(expected = foreseen)
   }
 
   /** Publishes what should run now that this job has produced a result. */
@@ -273,6 +315,7 @@ final class Worker[F[_]] private (
               None,
               job.stamps,
               chord.callback.contentType,
+              chord.andThen,
             )
             producer.send(envelope.message) *> Barrier.forget(store, chord.id)
         }
@@ -323,8 +366,12 @@ final class Worker[F[_]] private (
     )
   }
 
+  /** An ignored job records nothing, unless it failed and was told to keep
+    * its failures. */
   private def write(job: JobEnvelope, record: JobRecord): F[Unit] =
-    if (job.options.ignoreResult) F.unit else Results.record(store, record).void
+    if (!job.options.ignoreResult) Results.record(store, record).void
+    else if (job.options.storeErrors && record.error.isDefined) Results.record(store, record).void
+    else F.unit
 }
 
 object Worker {

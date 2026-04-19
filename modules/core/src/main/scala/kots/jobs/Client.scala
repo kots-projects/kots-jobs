@@ -77,25 +77,25 @@ final class Client[F[_]] private (
       last = steps.lastOption.map(_.id).getOrElse(first)
       now <- F.realTime
       head = chain.head
-      route = routes.of(head.task.name)
+      route = routes.of(head.name)
       envelope = JobEnvelope(
         first,
-        head.task.name,
-        head.task.args.encode(value),
+        head.name,
+        head.argsFor(value),
         head.options,
         1,
         head.options.expiresAfter.map(now + _),
         head.stamps,
-        head.task.contentType,
+        head.contentType,
         steps,
       )
       producer <- F.fromOption(
         producers.get(route.destination),
-        JobFailure.Unroutable(head.task.name, route.destination.name),
+        JobFailure.Unroutable(head.name, route.destination.name),
       )
-      _ <- Results.record(store, JobRecord.pending(first, head.task.name)).void
+      _ <- Results.record(store, JobRecord.pending(first, head.name)).void
       _ <- producer.send(routed(envelope.message, route))
-      _ <- sent(first, head.task.name)
+      _ <- sent(first, head.name)
     } yield new JobResult(last, chain.resultCodec, store)
 
   /** Publishes a job named by its task, with its arguments already encoded.
@@ -105,6 +105,7 @@ final class Client[F[_]] private (
     args: Array[Byte],
     options: JobOptions,
     contentType: ContentType,
+    stamps: Set[Stamp] = Set.empty,
   ): F[JobId] =
     for {
       id <- ids.next
@@ -117,7 +118,7 @@ final class Client[F[_]] private (
         options,
         1,
         options.expiresAfter.map(now + _),
-        Set.empty,
+        stamps,
         contentType,
       )
       producer <- F.fromOption(
@@ -136,7 +137,13 @@ final class Client[F[_]] private (
 
   /** Publishes one signature, on its own argument where it has one. */
   def submit[A, B](signature: Signature[F, A, B], value: A): F[JobResult[F, B]] =
-    submit(signature.task, signature.bound.getOrElse(value), signature.options, signature.stamps)
+    submitRaw(
+      signature.name,
+      signature.argsFor(value),
+      signature.options,
+      signature.contentType,
+      signature.stamps,
+    ).map(id => new JobResult(id, signature.result, store))
 
   /** Publishes every member of a group at once. */
   def submit[A, B](group: Group[F, A, B], value: A): F[GroupResult[F, B]] =
@@ -147,14 +154,16 @@ final class Client[F[_]] private (
     for {
       barrier <- ids.next
       callbackId <- ids.next
+      later <- chord.after.traverse(_ => ids.next)
+      body = chord.after.zip(later).map { case (step, id) => step.copy(id = id) }
       callback = chord.callback.step(callbackId)
-      _ <- published(chord.group, value, Some(ChordId(barrier.value) -> callback))
-    } yield new JobResult(callbackId, chord.callback.task.result, store)
+      _ <- published(chord.group, value, Some((ChordId(barrier.value), callback, body)))
+    } yield new JobResult(body.lastOption.map(_.id).getOrElse(callbackId), chord.resultCodec, store)
 
   private def published[A, B](
     group: Group[F, A, B],
     value: A,
-    barrier: Option[(ChordId, Step)],
+    barrier: Option[(ChordId, Step, List[Step])],
   ): F[List[JobId]] =
     for {
       now <- F.realTime
@@ -162,31 +171,32 @@ final class Client[F[_]] private (
         ids.next.map(id => (member, index, id))
       }
       _ <- members.traverse_ { case (member, index, id) =>
-        val route = routes.of(member.task.name)
+        val route = routes.of(member.name)
         val envelope = JobEnvelope(
           id,
-          member.task.name,
-          member.bound.map(member.task.args.encode).getOrElse(member.task.args.encode(value)),
+          member.name,
+          member.argsFor(value),
           member.options,
           1,
           member.options.expiresAfter.map(now + _),
           member.stamps,
-          member.task.contentType,
+          member.contentType,
           Nil,
-          None,
-          None,
-          barrier.map { case (chordId, callback) =>
-            ChordRef(chordId, index, group.size, callback)
+          Nil,
+          Nil,
+          Map.empty,
+          barrier.map { case (chordId, callback, body) =>
+            ChordRef(chordId, index, group.size, callback, body)
           },
         )
         for {
           producer <- F.fromOption(
             producers.get(route.destination),
-            JobFailure.Unroutable(member.task.name, route.destination.name),
+            JobFailure.Unroutable(member.name, route.destination.name),
           )
-          _ <- Results.record(store, JobRecord.pending(id, member.task.name)).void
+          _ <- Results.record(store, JobRecord.pending(id, member.name)).void
           _ <- producer.send(routed(envelope.message, route))
-          _ <- sent(id, member.task.name)
+          _ <- sent(id, member.name)
         } yield ()
       }
     } yield members.map(_._3)

@@ -15,7 +15,7 @@ lazy val commonSettings = Seq(
 lazy val root = (project in file("."))
   .settings(commonSettings)
   .settings(name := "kots-jobs", publish / skip := true)
-  .aggregate(core, mem, bound, prometheus, security, http, stream, interop, protocol, bench)
+  .aggregate(core, mem, bound, prometheus, security, http, stream, interop, protocol, bench, json)
 
 lazy val core = project
   .in(file("modules/core"))
@@ -36,6 +36,13 @@ lazy val bench = project
   .settings(name := "kots-jobs-bench", publish / skip := true)
   .settings(coverageMinimumStmtTotal := 0, coverageFailOnMinimum := false)
   .dependsOn(core, mem)
+
+lazy val json = project
+  .in(file("modules/json"))
+  .settings(commonSettings)
+  .settings(name := "kots-jobs-json")
+  .settings(libraryDependencies ++= Seq(circeCore, circeParser))
+  .dependsOn(core % "compile->compile;test->test", mem % "test->compile")
 
 lazy val protocol = project
   .in(file("modules/protocol"))
@@ -87,5 +94,14 @@ lazy val bound = project
   .settings(name := "kots-jobs-bound")
   .settings(libraryDependencies ++= Seq(messagingAmqp, cacheRedis))
   .settings(Test / fork := true, Test / parallelExecution := false)
+  .settings(
+    Test / testGrouping := (Test / definedTests).value.map { test =>
+      Tests.Group(
+        name = test.name,
+        tests = Seq(test),
+        runPolicy = Tests.SubProcess((Test / forkOptions).value),
+      )
+    }
+  )
   .dependsOn(core % "compile->compile;test->test")
 
