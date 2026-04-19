@@ -3,6 +3,7 @@ package kots.jobs
 import kots.cache.{Codec, CodecError}
 
 import java.nio.charset.StandardCharsets.UTF_8
+import java.time.Instant
 import java.util.Base64
 
 /** Text codecs for what a store outside this process has to hold. */
@@ -63,6 +64,42 @@ object JobCodecs {
               }
             } yield ChordState(size, produced.toMap)
           case _ => Left(CodecError("not a barrier"))
+        }
+    }
+
+  val entryName: Codec[String] =
+    new Codec[String] {
+      def encode(value: String): String = value
+      def decode(text: String): Either[CodecError, String] =
+        if (text.isEmpty) Left(CodecError("an empty entry name")) else Right(text)
+    }
+
+  val lastRun: Codec[LastRun] =
+    new Codec[LastRun] {
+      def encode(value: LastRun): String = s"${value.at.toEpochMilli}|${value.dueAt.toEpochMilli}"
+      def decode(text: String): Either[CodecError, LastRun] =
+        text.split("\\|", -1).toList match {
+          case at :: dueAt :: Nil =>
+            for {
+              ran <- at.toLongOption.toRight(CodecError("not a moment"))
+              due <- dueAt.toLongOption.toRight(CodecError("not a moment"))
+            } yield LastRun(Instant.ofEpochMilli(ran), Instant.ofEpochMilli(due))
+          case _ => Left(CodecError("not a last run"))
+        }
+    }
+
+  val lease: Codec[Lease] =
+    new Codec[Lease] {
+      def encode(value: Lease): String =
+        s"${encoder.encodeToString(value.holder.getBytes(UTF_8))}|${value.until.toEpochMilli}"
+      def decode(text: String): Either[CodecError, Lease] =
+        text.split("\\|", -1).toList match {
+          case holder :: until :: Nil =>
+            for {
+              who <- textOf(holder).filter(_.nonEmpty).toRight(CodecError("no holder"))
+              when <- until.toLongOption.toRight(CodecError("not a moment"))
+            } yield Lease(who, Instant.ofEpochMilli(when))
+          case _ => Left(CodecError("not a lease"))
         }
     }
 
@@ -127,6 +164,10 @@ object JobCodecs {
   private def textOf(part: String): Either[CodecError, String] =
     try Right(new String(decoder.decode(part), UTF_8))
     catch { case _: IllegalArgumentException => Left(CodecError("a field is not readable")) }
+
+  private implicit class EitherFilter(private val self: Either[CodecError, String]) {
+    def filter(predicate: String => Boolean): Option[String] = self.toOption.filter(predicate)
+  }
 
   private def bytesOf(text: String): Either[CodecError, Option[Array[Byte]]] =
     if (text.isEmpty) Right(None)
