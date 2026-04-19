@@ -22,6 +22,10 @@ object Dependencies {
   val http4sClient = "org.http4s" %% "http4s-ember-client" % http4sVersion % Test
   val circeCore = "io.circe" %% "circe-core" % "0.14.16"
 
+  val fs2Core = "co.fs2" %% "fs2-core" % "3.14.0"
+  val zio = "dev.zio" %% "zio" % "2.1.26" % Test
+  val zioInteropCats = "dev.zio" %% "zio-interop-cats" % "23.1.0.13" % Test
+
   val prometheusCore = "io.prometheus" % "prometheus-metrics-core" % "1.9.0"
   val prometheusHttpServer =
     "io.prometheus" % "prometheus-metrics-exporter-httpserver" % "1.9.0"
