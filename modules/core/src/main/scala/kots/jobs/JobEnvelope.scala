@@ -12,7 +12,12 @@ final case class JobEnvelope(
   options: JobOptions = JobOptions.default,
   attempt: Int = 1,
   expiresAt: Option[FiniteDuration] = None,
+  stamps: Set[Stamp] = Set.empty,
 ) {
+
+  /** The same job, labelled so a whole branch can be revoked at once. */
+  def stamped(stamp: Stamp): JobEnvelope = copy(stamps = stamps + stamp)
+
 
   /** The message a producer publishes, identity carried as headers. */
   def message: Message[Array[Byte]] =
@@ -24,6 +29,7 @@ final case class JobEnvelope(
         JobEnvelope.attemptHeader -> attempt.toString,
       ) ++
         expiresAt.map(at => JobEnvelope.expiresAtHeader -> at.toMillis.toString) ++
+        stamps.map(s => s"${JobEnvelope.stampPrefix}${s.name}" -> s.value) ++
         JobOptions.headers(options),
       None,
     )
@@ -44,6 +50,7 @@ object JobEnvelope {
   val taskHeader: String = "job-task"
   val attemptHeader: String = "job-attempt"
   val expiresAtHeader: String = "job-expires-at-ms"
+  val stampPrefix: String = "job-stamp-"
 
   /** Reads a received message as a job; an absent field is a parse failure. */
   def read(envelope: Envelope[Array[Byte]]): Either[JobFailure, JobEnvelope] =
@@ -59,6 +66,10 @@ object JobEnvelope {
         JobOptions.read(headers),
         headers.get(attemptHeader).flatMap(_.toIntOption).filter(_ > 0).getOrElse(1),
         headers.get(expiresAtHeader).flatMap(_.toLongOption).map(_.millis),
+        headers.collect {
+          case (name, value) if name.startsWith(stampPrefix) =>
+            Stamp(name.drop(stampPrefix.length), value)
+        }.toSet,
       )
     }
 
