@@ -15,13 +15,13 @@ lazy val commonSettings = Seq(
 lazy val root = (project in file("."))
   .settings(commonSettings)
   .settings(name := "kots-jobs", publish / skip := true)
-  .aggregate(core, mem, bound, prometheus, security, http, stream, interop, protocol)
+  .aggregate(core, mem, bound, prometheus, security, http, stream, interop, protocol, bench)
 
 lazy val core = project
   .in(file("modules/core"))
   .settings(commonSettings)
   .settings(name := "kots-jobs-core")
-  .settings(libraryDependencies ++= Seq(messagingCore, cacheCore, cacheMem % Test))
+  .settings(libraryDependencies ++= Seq(messagingCore, cacheCore, cacheMem % Test, messagingMem % Test))
 
 lazy val mem = project
   .in(file("modules/mem"))
@@ -29,6 +29,13 @@ lazy val mem = project
   .settings(name := "kots-jobs-mem")
   .settings(libraryDependencies ++= Seq(messagingMem, cacheMem))
   .dependsOn(core % "compile->compile;test->test")
+
+lazy val bench = project
+  .in(file("modules/bench"))
+  .settings(commonSettings)
+  .settings(name := "kots-jobs-bench", publish / skip := true)
+  .settings(coverageMinimumStmtTotal := 0, coverageFailOnMinimum := false)
+  .dependsOn(core, mem)
 
 lazy val protocol = project
   .in(file("modules/protocol"))
