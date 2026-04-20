@@ -29,4 +29,11 @@ object Codecs {
           case _ => Left(CodecError("not a pair"))
         })
     }
+
+  val longs: Codec[Long] =
+    new Codec[Long] {
+      def encode(value: Long): Array[Byte] = text.encode(value.toString)
+      def decode(bytes: Array[Byte]): Either[CodecError, Long] =
+        text.decode(bytes).flatMap(_.toLongOption.toRight(CodecError("not a base-10 long")))
+    }
 }

@@ -64,7 +64,7 @@ lazy val compat = project
     }
   )
   .settings(Test / fork := true, Test / parallelExecution := false)
-  .dependsOn(core % "compile->compile;test->test", protocol, mem % "test->compile")
+  .dependsOn(core % "compile->compile;test->test", protocol, json, mem % "test->compile")
 
 lazy val json = project
   .in(file("modules/json"))
