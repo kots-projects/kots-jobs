@@ -58,9 +58,9 @@ object TaskProtocolV2 {
       positional(job),
       keywords(job),
       Json.obj(
-        "callbacks" -> Json.Null,
-        "errbacks" -> Json.Null,
-        "chain" -> Json.Null,
+        "callbacks" -> Embedded.listed(job.onSuccess),
+        "errbacks" -> Embedded.listed(job.onError),
+        "chain" -> Embedded.listed(job.continuation.reverse),
         "chord" -> Json.Null,
       ),
     )
@@ -109,6 +109,11 @@ object TaskProtocolV2 {
       args <- parts.headOption.flatMap(_.asArray).toRight(JobFailure.Undecodable(TaskName(task)))
       written = Json.arr(args.toSeq: _*).noSpaces
       keywords = parts.lift(1).flatMap(_.asObject).map(Json.fromJsonObject(_).noSpaces).filter(_ != "{}")
+      embed = parts.lift(2).flatMap(_.asObject)
+      held = JobId(id)
+      chain = Embedded.steps(embed.flatMap(_("chain")), held, reversed = true)
+      callbacks = Embedded.steps(embed.flatMap(_("callbacks")), held, reversed = false)
+      errbacks = Embedded.steps(embed.flatMap(_("errbacks")), held, reversed = false)
       retries = headers.get("retries").flatMap(_.toIntOption).getOrElse(0)
       limits = headers.get("timelimit").flatMap(parser.parse(_).toOption).flatMap(_.asArray)
       hard = limits.flatMap(_.lift(0)).flatMap(_.asNumber).map(_.toDouble.toLong.seconds)
@@ -135,9 +140,9 @@ object TaskProtocolV2 {
       headers.get("expires").filter(_.nonEmpty).filter(_ != "null").flatMap(read),
       stamps,
       contentType,
-      Nil,
-      Nil,
-      Nil,
+      chain,
+      callbacks,
+      errbacks,
       headers.filterNot { case (name, value) => TaskProtocolV2.known(name) || value == "null" },
       keywords,
     )
