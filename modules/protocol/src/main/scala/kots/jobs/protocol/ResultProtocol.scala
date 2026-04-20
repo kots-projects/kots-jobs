@@ -38,19 +38,24 @@ object ResultProtocol {
 
   def state(name: String): Option[JobState] = inward.get(name)
 
-  /** Writes a record in the shape a foreign consumer reads. */
+  /** Writes a record in the shape a foreign consumer reads. An error's type
+    * is split the way the format splits it: the name alone under exc_type
+    * and what it belongs to under exc_module. */
   def write(record: JobRecord, at: Instant): String = {
     val value = record.result
       .map(bytes => new String(bytes, UTF_8))
       .flatMap(text => parser.parse(text).toOption.orElse(Some(Json.fromString(text))))
       .getOrElse(Json.Null)
-    val failure = record.error.map(held =>
+    val failure = record.error.map { held =>
+      val dot = held.kind.lastIndexOf('.')
+      val simple = if (dot > 0) held.kind.substring(dot + 1) else held.kind
+      val module = if (dot > 0) Json.fromString(held.kind.substring(0, dot)) else Json.Null
       Json.obj(
-        "exc_type" -> Json.fromString(held.kind),
+        "exc_type" -> Json.fromString(simple),
         "exc_message" -> Json.arr(Json.fromString(held.description)),
-        "exc_module" -> Json.Null,
+        "exc_module" -> module,
       )
-    )
+    }
     Json
       .obj(
         "task_id" -> Json.fromString(record.id.value),
@@ -84,7 +89,9 @@ object ResultProtocol {
               .flatMap(_.headOption)
               .flatMap(_.asString)
               .getOrElse("")
-            JobError(kind, message, cursor.get[String]("traceback").toOption)
+            val module = o("exc_module").flatMap(_.asString).filter(_.nonEmpty)
+            val full = module.fold(kind)(held => s"$held.$kind")
+            JobError(full, message, cursor.get[String]("traceback").toOption)
           }
       JobRecord(
         JobId(id),
