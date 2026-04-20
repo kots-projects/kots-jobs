@@ -15,7 +15,20 @@ lazy val commonSettings = Seq(
 lazy val root = (project in file("."))
   .settings(commonSettings)
   .settings(name := "kots-jobs", publish / skip := true)
-  .aggregate(core, mem, bound, prometheus, security, http, stream, interop, protocol, bench, json)
+  .aggregate(
+    core,
+    mem,
+    bound,
+    prometheus,
+    security,
+    http,
+    stream,
+    interop,
+    protocol,
+    bench,
+    json,
+    compat,
+  )
 
 lazy val core = project
   .in(file("modules/core"))
@@ -36,6 +49,22 @@ lazy val bench = project
   .settings(name := "kots-jobs-bench", publish / skip := true)
   .settings(coverageMinimumStmtTotal := 0, coverageFailOnMinimum := false)
   .dependsOn(core, mem)
+
+lazy val compat = project
+  .in(file("modules/compat"))
+  .settings(commonSettings)
+  .settings(name := "kots-jobs-compat", publish / skip := true)
+  .settings(coverageMinimumStmtTotal := 0, coverageFailOnMinimum := false)
+  .settings(resolvers += Resolver.mavenLocal)
+  .settings(libraryDependencies ++= Seq(messagingAmqp, jacksonDatabind % Test))
+  .settings(
+    Test / unmanagedJars ++= {
+      val jar = baseDirectory.value / ".." / ".." / ".." / "celery4j" / "target" / "celery4j-1.0.0.jar"
+      if (jar.exists) Seq(Attributed.blank(jar)) else Seq.empty
+    }
+  )
+  .settings(Test / fork := true, Test / parallelExecution := false)
+  .dependsOn(core % "compile->compile;test->test", protocol, mem % "test->compile")
 
 lazy val json = project
   .in(file("modules/json"))
