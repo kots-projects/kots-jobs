@@ -7,7 +7,7 @@ import dev.profunktor.redis4cats.Redis
 import dev.profunktor.redis4cats.RedisCommands
 import dev.profunktor.redis4cats.effect.Log.NoOp._
 import kots.cache.Cache
-import kots.cache.redis.RedisCache
+import kots.cache.redis.{Namespace, RedisCache}
 import kots.jobs._
 import kots.messaging._
 import kots.messaging.amqp.{AmqpBroker, AmqpSettings}
@@ -20,6 +20,8 @@ import scala.util.chaining._
 
 /** What happens to work in flight when the things it depends on go away. */
 class HardeningSuite extends CatsEffectSuite {
+
+  private def ns(raw: String): Namespace = Namespace.parse(raw).fold(message => fail(message), identity)
 
   override def munitIOTimeout: Duration = 300.seconds
 
@@ -39,7 +41,7 @@ class HardeningSuite extends CatsEffectSuite {
       redis._1,
       JobCodecs.jobId,
       JobCodecs.jobRecord,
-      namespace,
+      ns(namespace),
       None,
     )
 

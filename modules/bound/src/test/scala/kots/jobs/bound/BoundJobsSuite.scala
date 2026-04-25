@@ -6,7 +6,7 @@ import dev.profunktor.redis4cats.Redis
 import dev.profunktor.redis4cats.RedisCommands
 import dev.profunktor.redis4cats.effect.Log.NoOp._
 import kots.cache.Cache
-import kots.cache.redis.RedisCache
+import kots.cache.redis.{Namespace, RedisCache}
 import kots.jobs._
 import kots.messaging.Broker
 import kots.messaging.amqp.AmqpSettings
@@ -15,6 +15,8 @@ import java.util.UUID
 
 /** The same contract, against a broker and a store outside this process. */
 class BoundJobsSuite extends JobsContract {
+
+  private def ns(raw: String): Namespace = Namespace.parse(raw).fold(message => fail(message), identity)
 
   private lazy val amqp = AmqpSettings.local("amqp://127.0.0.1:5672")
   private lazy val redisUri = "redis://127.0.0.1:6380"
@@ -29,7 +31,7 @@ class BoundJobsSuite extends JobsContract {
   }
 
   def pair: Resource[IO, (Broker[IO, Array[Byte]], Cache[IO, JobId, JobRecord])] =
-    BoundJobs.create[IO](amqp, redisUri, namespace, resultsFor = None)
+    BoundJobs.create[IO](amqp, redisUri, ns(namespace), resultsFor = None)
 
   override def barrier: IO[Cache[IO, ChordId, ChordState]] =
     IO {
@@ -37,7 +39,7 @@ class BoundJobsSuite extends JobsContract {
         redis._1,
         JobCodecs.chordId,
         JobCodecs.chordState,
-        s"$namespace-barrier",
+        ns(s"$namespace-barrier"),
         None,
       )
     }
@@ -48,7 +50,7 @@ class BoundJobsSuite extends JobsContract {
         redis._1,
         JobCodecs.entryName,
         JobCodecs.lastRun,
-        s"$namespace-runs-${UUID.randomUUID()}",
+        ns(s"$namespace-runs-${UUID.randomUUID()}"),
         None,
       )
     }
@@ -59,7 +61,7 @@ class BoundJobsSuite extends JobsContract {
         redis._1,
         JobCodecs.entryName,
         JobCodecs.lease,
-        s"$namespace-leases-${UUID.randomUUID()}",
+        ns(s"$namespace-leases-${UUID.randomUUID()}"),
         None,
       )
     }
@@ -71,14 +73,14 @@ class BoundJobsSuite extends JobsContract {
           redis._1,
           JobCodecs.jobId,
           JobCodecs.revocation,
-          s"$namespace-revoked",
+          ns(s"$namespace-revoked"),
           None,
         ),
         RedisCache.of[IO, Stamp, Revocation](
           redis._1,
           JobCodecs.stamp,
           JobCodecs.revocation,
-          s"$namespace-stamped",
+          ns(s"$namespace-stamped"),
           None,
         ),
       )

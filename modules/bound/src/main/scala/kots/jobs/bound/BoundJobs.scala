@@ -5,7 +5,7 @@ import cats.syntax.all._
 import dev.profunktor.redis4cats.Redis
 import dev.profunktor.redis4cats.effect.Log
 import kots.cache.Cache
-import kots.cache.redis.RedisCache
+import kots.cache.redis.{Namespace, RedisCache}
 import kots.jobs._
 import kots.messaging.amqp.{AmqpBroker, AmqpSettings}
 import kots.messaging.{Broker, Entropy}
@@ -19,7 +19,7 @@ object BoundJobs {
   def create[F[_]: Log](
     amqp: AmqpSettings,
     redisUri: String,
-    namespace: String,
+    namespace: Namespace,
     resultsFor: Option[FiniteDuration],
   )(implicit F: Async[F]): Resource[F, (Broker[F, Array[Byte]], Cache[F, JobId, JobRecord])] =
     for {

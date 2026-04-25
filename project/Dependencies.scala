@@ -8,12 +8,13 @@ object Dependencies {
   val catsEffectTestkit = "org.typelevel" %% "cats-effect-testkit" % "3.7.1" % Test
 
   val siblingVersion = "0.1.1"
+  val cacheVersion = "0.2.0"
 
   val messagingCore = "io.github.kots-projects.messaging" %% "kots-messaging-core" % siblingVersion
   val messagingMem = "io.github.kots-projects.messaging" %% "kots-messaging-mem" % siblingVersion
-  val cacheCore = "io.github.kots-projects.cache" %% "kots-cache-core" % siblingVersion
-  val cacheMem = "io.github.kots-projects.cache" %% "kots-cache-mem" % siblingVersion
-  val cacheRedis = "io.github.kots-projects.cache" %% "kots-cache-redis" % siblingVersion
+  val cacheCore = "io.github.kots-projects.cache" %% "kots-cache-core" % cacheVersion
+  val cacheMem = "io.github.kots-projects.cache" %% "kots-cache-mem" % cacheVersion
+  val cacheRedis = "io.github.kots-projects.cache" %% "kots-cache-redis" % cacheVersion
   val messagingAmqp = "io.github.kots-projects.messaging" %% "kots-messaging-amqp" % siblingVersion
 
   val http4sVersion = "0.23.30"
