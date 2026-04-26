@@ -1,6 +1,6 @@
 package kots.jobs
 
-import cats.Applicative
+import cats.{Applicative, Monoid}
 import cats.effect.kernel.Ref
 import cats.syntax.all._
 import kots.messaging.{Codec, CodecError, Message, Producer}
@@ -61,6 +61,13 @@ object Events {
   def both[F[_]](first: Events[F], second: Events[F])(implicit F: Applicative[F]): Events[F] =
     new Events[F] {
       def emit(event: JobEvent): F[Unit] = first.emit(event) *> second.emit(event)
+    }
+
+  /** Sinks combine in order; the sink that does nothing is the identity. */
+  implicit def monoid[F[_]: Applicative]: Monoid[Events[F]] =
+    new Monoid[Events[F]] {
+      val empty: Events[F] = noop[F]
+      def combine(first: Events[F], second: Events[F]): Events[F] = both(first, second)
     }
 }
 

@@ -6,6 +6,8 @@ object Dependencies {
   val catsEffect = "org.typelevel" %% "cats-effect" % "3.7.1"
   val munitCatsEffect = "org.typelevel" %% "munit-cats-effect" % "2.1.0" % Test
   val catsEffectTestkit = "org.typelevel" %% "cats-effect-testkit" % "3.7.1" % Test
+  val catsLaws = "org.typelevel" %% "cats-laws" % "2.13.0" % Test
+  val disciplineMunit = "org.typelevel" %% "discipline-munit" % "2.0.0" % Test
 
   val messagingVersion = "0.2.1"
   val cacheVersion = "0.2.0"
