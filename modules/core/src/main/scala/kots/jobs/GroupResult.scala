@@ -4,14 +4,14 @@ import cats.MonadThrow
 import cats.effect.kernel.Temporal
 import cats.syntax.all._
 import kots.cache.Cache
-import kots.messaging.Codec
+import kots.messaging.Decoder
 
 import scala.concurrent.duration.FiniteDuration
 
 /** Handle on a group: what each member is doing and what each produced. */
 final class GroupResult[F[_], B](
   val ids: List[JobId],
-  codec: Codec[B],
+  codec: Decoder[B],
   store: Cache[F, JobId, JobRecord],
 )(implicit F: MonadThrow[F]) {
 
@@ -62,7 +62,7 @@ object GroupResult {
   def restore[F[_]: MonadThrow, B](
     groups: Cache[F, String, List[JobId]],
     under: String,
-    codec: Codec[B],
+    codec: Decoder[B],
     store: Cache[F, JobId, JobRecord],
   ): F[Option[GroupResult[F, B]]] =
     groups.get(under).map(_.map(new GroupResult(_, codec, store)))

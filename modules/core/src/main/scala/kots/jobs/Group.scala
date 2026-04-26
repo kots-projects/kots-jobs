@@ -1,11 +1,11 @@
 package kots.jobs
 
-import kots.messaging.Codec
+import kots.messaging.Decoder
 
 /** Jobs that run at the same time, each on its own. */
 final case class Group[F[_], A, B](
   members: List[Signature[F, A, B]],
-  private[jobs] val resultCodec: Codec[B],
+  private[jobs] val resultCodec: Decoder[B],
 ) {
 
   def size: Int = members.length
@@ -27,7 +27,7 @@ object Group {
     Group(values.map(Signature.of(task, _)), task.result)
 
   /** Many signatures, which need not be of the same task. */
-  def ofAll[F[_], A, B](codec: Codec[B], members: List[Signature[F, A, B]]): Group[F, A, B] =
+  def ofAll[F[_], A, B](codec: Decoder[B], members: List[Signature[F, A, B]]): Group[F, A, B] =
     Group(members, codec)
 
   /** One task over pairs of arguments, which is the reference's starmap:
@@ -52,7 +52,7 @@ final case class Chord[F[_], A, B, C](
   group: Group[F, A, B],
   callback: Signature[F, List[B], _],
   private[jobs] val after: List[Step],
-  private[jobs] val resultCodec: Codec[C],
+  private[jobs] val resultCodec: Decoder[C],
 ) {
 
   /** The chord, then that step on what its body produced. A chord whose body

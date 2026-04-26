@@ -4,7 +4,7 @@ import cats.MonadThrow
 import cats.effect.kernel.Temporal
 import cats.syntax.all._
 import kots.cache.Cache
-import kots.messaging.Codec
+import kots.messaging.Decoder
 
 import scala.concurrent.duration.FiniteDuration
 
@@ -15,7 +15,7 @@ final case class JobNotReady(id: JobId, waited: FiniteDuration)
 /** Handle on one submitted job: what state it is in and what it produced. */
 final class JobResult[F[_], B](
   val id: JobId,
-  codec: Codec[B],
+  codec: Decoder[B],
   store: Cache[F, JobId, JobRecord],
 )(implicit F: MonadThrow[F]) {
 

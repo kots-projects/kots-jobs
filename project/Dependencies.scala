@@ -9,8 +9,8 @@ object Dependencies {
   val catsLaws = "org.typelevel" %% "cats-laws" % "2.13.0" % Test
   val disciplineMunit = "org.typelevel" %% "discipline-munit" % "2.0.0" % Test
 
-  val messagingVersion = "0.2.1"
-  val cacheVersion = "0.2.0"
+  val messagingVersion = "0.3.0"
+  val cacheVersion = "0.2.2"
 
   val messagingCore = "io.github.kots-projects.messaging" %% "kots-messaging-core" % messagingVersion
   val messagingMem = "io.github.kots-projects.messaging" %% "kots-messaging-mem" % messagingVersion

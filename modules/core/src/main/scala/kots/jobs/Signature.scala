@@ -1,6 +1,6 @@
 package kots.jobs
 
-import kots.messaging.Codec
+import kots.messaging.Decoder
 
 /** One step of a composition as it travels: enough to run it, and no more. */
 final case class Step(
@@ -21,7 +21,7 @@ final case class Step(
 final case class Signature[F[_], A, B](
   name: TaskName,
   encode: A => Array[Byte],
-  result: Codec[B],
+  result: Decoder[B],
   contentType: ContentType,
   options: JobOptions,
   stamps: Set[Stamp],
@@ -74,7 +74,7 @@ final case class Chain[F[_], A, B](
   head: Signature[F, A, _],
   private[jobs] val tail: List[Step],
   private[jobs] val tailStamps: List[Set[Stamp]],
-  private[jobs] val resultCodec: Codec[B],
+  private[jobs] val resultCodec: Decoder[B],
 ) {
 
   /** The chain, then that step on what the chain produced. */
