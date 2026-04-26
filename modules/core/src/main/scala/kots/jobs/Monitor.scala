@@ -1,6 +1,7 @@
 package kots.jobs
 
-import cats.effect.kernel.{Ref, Temporal}
+import cats.Monad
+import cats.effect.kernel.Ref
 import cats.syntax.all._
 import kots.messaging.Consumer
 
@@ -24,7 +25,7 @@ object ClusterState {
 }
 
 /** Rebuilds the cluster from its events, and from nothing else. */
-final class Monitor[F[_]] private (state: Ref[F, ClusterState])(implicit F: Temporal[F]) {
+final class Monitor[F[_]] private (state: Ref[F, ClusterState])(implicit F: Monad[F]) {
 
   def snapshot: F[ClusterState] = state.get
 
@@ -47,7 +48,7 @@ final class Monitor[F[_]] private (state: Ref[F, ClusterState])(implicit F: Temp
 
 object Monitor {
 
-  def create[F[_]: Temporal]: F[Monitor[F]] =
+  def create[F[_]: Ref.Make: Monad]: F[Monitor[F]] =
     Ref.of[F, ClusterState](ClusterState.empty).map(new Monitor(_))
 
   /** How one event changes what is known. States never move backwards. */

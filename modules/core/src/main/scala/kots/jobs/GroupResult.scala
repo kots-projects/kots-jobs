@@ -1,5 +1,6 @@
 package kots.jobs
 
+import cats.MonadThrow
 import cats.effect.kernel.Temporal
 import cats.syntax.all._
 import kots.cache.Cache
@@ -12,7 +13,7 @@ final class GroupResult[F[_], B](
   val ids: List[JobId],
   codec: Codec[B],
   store: Cache[F, JobId, JobRecord],
-)(implicit F: Temporal[F]) {
+)(implicit F: MonadThrow[F]) {
 
   private def handles: List[JobResult[F, B]] = ids.map(new JobResult(_, codec, store))
 
@@ -42,16 +43,23 @@ final class GroupResult[F[_], B](
     )
 
   /** Waits for every member; a member that did not succeed raises here. */
-  def join(within: FiniteDuration, every: FiniteDuration): F[List[B]] =
-    handles.traverse(_.await(within, every))
+  def join(within: FiniteDuration, every: FiniteDuration)(implicit T: Temporal[F]): F[List[B]] =
+    GroupResult.joined(handles, within, every)
 
   def forget: F[Unit] = ids.traverse_(Results.forget(store, _))
 }
 
 object GroupResult {
 
+  private def joined[F[_]: Temporal, B](
+    handles: List[JobResult[F, B]],
+    within: FiniteDuration,
+    every: FiniteDuration,
+  ): F[List[B]] =
+    handles.traverse(_.await(within, every))
+
   /** The handle a group was saved under, or nothing if it was not. */
-  def restore[F[_]: Temporal, B](
+  def restore[F[_]: MonadThrow, B](
     groups: Cache[F, String, List[JobId]],
     under: String,
     codec: Codec[B],

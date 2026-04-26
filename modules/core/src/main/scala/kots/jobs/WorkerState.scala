@@ -1,6 +1,6 @@
 package kots.jobs
 
-import cats.effect.kernel.{Deferred, Ref, Temporal}
+import cats.effect.kernel.{Clock, Concurrent, Deferred, Ref}
 import cats.syntax.all._
 
 import scala.concurrent.duration.FiniteDuration
@@ -45,7 +45,7 @@ private[jobs] final case class Books[F[_]](
 final class WorkerState[F[_]] private (
   books: Ref[F, Books[F]],
   startedAt: FiniteDuration,
-)(implicit F: Temporal[F]) {
+)(implicit F: Concurrent[F], C: Clock[F]) {
 
   /** Jobs taken from the broker and not yet started. */
   def reserved: F[List[RunningJob]] = books.get.map(_.reserved.values.toList)
@@ -60,12 +60,12 @@ final class WorkerState[F[_]] private (
 
   /** Everything the reference's own stats command reports that applies here. */
   def stats(poolSize: Int): F[WorkerStats] =
-    (books.get, F.monotonic).mapN { (held, now) =>
+    (books.get, C.monotonic).mapN { (held, now) =>
       WorkerStats(held.counts, held.active.size, held.reserved.size, poolSize, now - startedAt)
     }
 
   private[jobs] def reserve(job: JobEnvelope): F[Unit] =
-    F.monotonic.flatMap { now =>
+    C.monotonic.flatMap { now =>
       books.update { held =>
         val c = held.counts
         held.copy(
@@ -80,7 +80,7 @@ final class WorkerState[F[_]] private (
 
   private[jobs] def start(job: JobEnvelope): F[Deferred[F, Unit]] =
     for {
-      now <- F.monotonic
+      now <- C.monotonic
       signal <- Deferred[F, Unit]
       running = RunningJob(job.id, job.task, job.attempt, now)
       _ <- books.update(held =>
@@ -106,7 +106,7 @@ final class WorkerState[F[_]] private (
 
 object WorkerState {
 
-  def create[F[_]](implicit F: Temporal[F]): F[WorkerState[F]] =
-    (Ref.of[F, Books[F]](Books(Map.empty, Map.empty, WorkerCounts.zero)), F.monotonic)
+  def create[F[_]](implicit F: Concurrent[F], C: Clock[F]): F[WorkerState[F]] =
+    (Ref.of[F, Books[F]](Books(Map.empty, Map.empty, WorkerCounts.zero)), C.monotonic)
       .mapN(new WorkerState(_, _))
 }

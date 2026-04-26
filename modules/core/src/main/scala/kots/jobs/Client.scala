@@ -1,6 +1,7 @@
 package kots.jobs
 
-import cats.effect.kernel.{Resource, Temporal}
+import cats.MonadThrow
+import cats.effect.kernel.{Clock, Resource}
 import cats.syntax.all._
 import kots.cache.Cache
 import kots.messaging.{Broker, Destination, Message, Producer}
@@ -13,7 +14,7 @@ final class Client[F[_]] private (
   store: Cache[F, JobId, JobRecord],
   events: Events[F],
   signer: Signer[F],
-)(implicit F: Temporal[F]) {
+)(implicit F: MonadThrow[F], C: Clock[F]) {
 
   /** The same client, sealing everything it publishes. */
   def sealing(seal: Signer[F]): Client[F] =
@@ -24,7 +25,7 @@ final class Client[F[_]] private (
     new Client(producers, routes, ids, store, feed, signer)
 
   private def sent(id: JobId, task: TaskName): F[Unit] =
-    F.realTimeInstant.flatMap(now => events.emit(JobEvent.Sent(id, task, now)))
+    C.realTimeInstant.flatMap(now => events.emit(JobEvent.Sent(id, task, now)))
 
   /** Publishes one job under the task's own options. */
   def submit[A, B](task: Task[F, A, B], value: A): F[JobResult[F, B]] =
@@ -43,7 +44,7 @@ final class Client[F[_]] private (
   ): F[JobResult[F, B]] =
     for {
       id <- ids.next
-      now <- F.realTime
+      now <- C.realTime
       route = routes.of(task.name)
       envelope = JobEnvelope(
         id,
@@ -75,7 +76,7 @@ final class Client[F[_]] private (
       later <- chain.tail.traverse(_ => ids.next)
       steps = chain.tail.zip(later).map { case (step, id) => step.copy(id = id) }
       last = steps.lastOption.map(_.id).getOrElse(first)
-      now <- F.realTime
+      now <- C.realTime
       head = chain.head
       route = routes.of(head.name)
       envelope = JobEnvelope(
@@ -110,7 +111,7 @@ final class Client[F[_]] private (
   ): F[JobId] =
     for {
       id <- ids.next
-      now <- F.realTime
+      now <- C.realTime
       route = routes.of(task)
       envelope = JobEnvelope(
         id,
@@ -167,7 +168,7 @@ final class Client[F[_]] private (
     barrier: Option[(ChordId, Step, List[Step])],
   ): F[List[JobId]] =
     for {
-      now <- F.realTime
+      now <- C.realTime
       members <- group.members.zipWithIndex.traverse { case (member, index) =>
         ids.next.map(id => (member, index, id))
       }
@@ -212,7 +213,7 @@ final class Client[F[_]] private (
 
 object Client {
 
-  def apply[F[_]: Temporal](
+  def apply[F[_]: MonadThrow: Clock](
     producer: Producer[F, Array[Byte]],
     destination: Destination,
     ids: JobIds[F],
@@ -221,7 +222,7 @@ object Client {
     new Client(Map(destination -> producer), Routes.to(destination), ids, store, Events.noop[F], Signer.none[F])
 
   /** A client that opens one producer per destination its table names. */
-  def routed[F[_]: Temporal](
+  def routed[F[_]: MonadThrow: Clock](
     broker: Broker[F, Array[Byte]],
     routes: Routes,
     ids: JobIds[F],

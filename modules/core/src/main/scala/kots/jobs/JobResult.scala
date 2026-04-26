@@ -1,5 +1,6 @@
 package kots.jobs
 
+import cats.MonadThrow
 import cats.effect.kernel.Temporal
 import cats.syntax.all._
 import kots.cache.Cache
@@ -16,7 +17,7 @@ final class JobResult[F[_], B](
   val id: JobId,
   codec: Codec[B],
   store: Cache[F, JobId, JobRecord],
-)(implicit F: Temporal[F]) {
+)(implicit F: MonadThrow[F]) {
 
   def record: F[Option[JobRecord]] = Results.read(store, id)
 
@@ -39,7 +40,20 @@ final class JobResult[F[_], B](
     }
 
   /** Polls until the job is ready or the caller's patience is spent. */
-  def await(within: FiniteDuration, every: FiniteDuration): F[B] =
+  def await(within: FiniteDuration, every: FiniteDuration)(implicit T: Temporal[F]): F[B] =
+    JobResult.awaiting(id, poll, within, every)
+
+  def forget: F[Unit] = Results.forget(store, id)
+}
+
+object JobResult {
+
+  private def awaiting[F[_], B](
+    id: JobId,
+    poll: F[Option[B]],
+    within: FiniteDuration,
+    every: FiniteDuration,
+  )(implicit F: Temporal[F]): F[B] =
     F.monotonic.flatMap { started =>
       def loop: F[B] =
         poll.flatMap {
@@ -52,6 +66,4 @@ final class JobResult[F[_], B](
         }
       loop
     }
-
-  def forget: F[Unit] = Results.forget(store, id)
 }
