@@ -19,7 +19,7 @@ class JoseSignerSuite extends CatsEffectSuite {
 
   private val kid =
     KeyId.from("jobs-1").getOrElse(fail("a key identity this library will not read"))
-  private val destination = Destination("sealed")
+  private val destination = Dest.of("sealed")
   private val settings = ConsumerSettings.default.withBackoff(Backoff.none)
 
   private val echo: Task[IO, String, String] =
@@ -56,7 +56,7 @@ class JoseSignerSuite extends CatsEffectSuite {
     val seal = signer(keyPair)
     seal.seal(envelope).map { sealed_ =>
       val read = JobEnvelope
-        .read(kots.messaging.Envelope(kots.messaging.MessageId("m"), sealed_.message, 1))
+        .read(kots.messaging.Envelope(kots.messaging.MessageId("m"), sealed_.message, 1, redelivered = false))
         .getOrElse(fail("a sealed envelope did not read back"))
       assertEquals(Canonical.of(read), Canonical.of(sealed_))
       assertEquals(read.seal, sealed_.seal)

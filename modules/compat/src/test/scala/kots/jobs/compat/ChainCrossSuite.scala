@@ -52,13 +52,13 @@ class ChainCrossSuite extends CatsEffectSuite {
     (OurBroker.bytes[IO](amqp, Entropy.system[IO]), peerBroker(name)).tupled.use {
       case (mine, theirs) =>
         for {
-          _ <- mine.admin.declare(Destination(name))
-          _ <- mine.producer(Destination(name)).use(_.send(TaskProtocolV2.write(job, "kots@here")))
+          _ <- mine.admin.declare(Dest.of(name))
+          _ <- mine.producer(Dest.of(name)).use(_.send(TaskProtocolV2.write(job, "kots@here")))
           ran <- IO.blocking {
             val worker = new Worker(theirs, kept, PeerWorker.registry)
             worker.some(name, Duration.ofSeconds(20), 2)
           }
-          _ <- mine.admin.delete(Destination(name)).attempt
+          _ <- mine.admin.delete(Dest.of(name)).attempt
         } yield {
           assertEquals(ran.size(), 2, "the peer should have run both steps of the chain")
           val step = kept

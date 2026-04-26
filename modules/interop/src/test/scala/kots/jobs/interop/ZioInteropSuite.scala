@@ -12,7 +12,7 @@ import zio.interop.catz._
 /** The same artifacts, driven from the other effect system. */
 class ZioInteropSuite extends CatsEffectSuite {
 
-  private val destination = Destination("interop")
+  private val destination = Dest.of("interop")
   private val settings = ConsumerSettings.default.withBackoff(Backoff.none)
 
   private val double: Task[ZTask, Int, Int] =

@@ -6,7 +6,7 @@ import munit.FunSuite
 class JobEnvelopeSuite extends FunSuite {
 
   private def received(message: Message[Array[Byte]]): Envelope[Array[Byte]] =
-    Envelope(MessageId("m-1"), message, 1)
+    Envelope(MessageId("m-1"), message, 1, redelivered = false)
 
   test("a job read back carries the identity it was published with") {
     val job = JobEnvelope(JobId("j-1"), TaskName("echo"), Codecs.text.encode("one"))

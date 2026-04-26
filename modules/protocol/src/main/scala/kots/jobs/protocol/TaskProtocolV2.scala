@@ -87,7 +87,7 @@ object TaskProtocolV2 {
       MessageProperties.default
         .withContentType(contentType.value)
         .withCorrelationId(job.id.value)
-        .withReplyTo(Destination(job.id.value))
+        .copy(replyTo = Destination.parse(job.id.value).toOption)
         .withPersistent(true)
         .withPriority(0),
     )

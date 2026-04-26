@@ -70,6 +70,7 @@ object Peer {
         None,
       ),
       1,
+      redelivered = false,
     )
   }
 }

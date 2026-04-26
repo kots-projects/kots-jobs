@@ -44,6 +44,7 @@ class CapturedMessageSuite extends FunSuite {
           .withCorrelationId(properties.get[String]("correlation_id").getOrElse("")),
       ),
       1,
+      redelivered = false,
     )
   }
 

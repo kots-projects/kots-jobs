@@ -118,19 +118,20 @@ final class Worker[F[_]] private (
         val refuses = JobEnvelope
           .read(delivery.envelope)
           .fold(_ => false, _.options.rejectOnWorkerLost)
-        Ref.of[F, Boolean](false).flatMap { lost =>
+        Ref.of[F, Boolean](false).flatMap { gaveUp =>
           val guarded = new Delivery[F, Array[Byte]] {
             val envelope: Envelope[Array[Byte]] = delivery.envelope
             def ack: F[Unit] = delivery.ack
             def reject: F[Unit] = delivery.reject
-            def release: F[Unit] = lost.get.ifM(F.unit, delivery.release)
+            def release: F[Unit] = gaveUp.get.ifM(F.unit, delivery.release)
             def deadLetter: F[Unit] = delivery.deadLetter
             def extend(by: FiniteDuration): F[Unit] = delivery.extend(by)
+            def lost: Option[F[Unit]] = delivery.lost
           }
           val renewing: F[Throwable] =
             (F.sleep(lease / 2) *> delivery.extend(lease)).foreverM[Unit].attempt.flatMap {
               outcome =>
-                lost.set(refuses).as(outcome.swap.getOrElse(LeaseLost(delivery.envelope.id.value)))
+                gaveUp.set(refuses).as(outcome.swap.getOrElse(LeaseLost(delivery.envelope.id.value)))
             }
           F.race(work(guarded), renewing).flatMap {
             case Left(envelope) => F.pure(envelope)

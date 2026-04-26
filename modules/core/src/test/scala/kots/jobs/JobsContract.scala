@@ -110,7 +110,7 @@ abstract class JobsContract extends CatsEffectSuite {
   private val settings = ConsumerSettings.default.withBackoff(Backoff.none)
 
   /** Each case owns its destination and leaves none behind (R-24). */
-  private def ownDestination: Resource[IO, Destination] = Resource.unit[IO].map(_ => Destination(s"jobs-${UUID.randomUUID()}"))
+  private def ownDestination: Resource[IO, Destination] = Resource.unit[IO].map(_ => Dest.of(s"jobs-${UUID.randomUUID()}"))
 
   private val echo: Task[IO, String, String] =
     Task.of(TaskName("echo"), Codecs.text, Codecs.text)(IO.pure)
@@ -133,7 +133,7 @@ abstract class JobsContract extends CatsEffectSuite {
       destination <- ownDestination
       _ <- Resource.make(broker.admin.declare(destination))(_ =>
         broker.admin.delete(destination).attempt.void *>
-          broker.admin.delete(Destination(s"${destination.name}.delay")).attempt.void
+          broker.admin.delete(Dest.of(s"${destination.name}.delay")).attempt.void
       )
       producer <- broker.producer(destination)
       consumer <- broker.consumer(destination, settings)
@@ -941,7 +941,7 @@ abstract class JobsContract extends CatsEffectSuite {
   test("a stamp survives the journey to the worker") {
     val stamp = Stamp("group", "g-1")
     val job = JobEnvelope(JobId("j"), TaskName("t"), Codecs.text.encode("x")).stamped(stamp)
-    val read = JobEnvelope.read(Envelope(MessageId("m"), job.message, 1))
+    val read = JobEnvelope.read(Envelope(MessageId("m"), job.message, 1, redelivered = false))
     assertEquals(read.map(_.stamps), Right(Set(stamp)))
   }
 
@@ -978,7 +978,7 @@ abstract class JobsContract extends CatsEffectSuite {
 
   test("a routed task lands in its own destination and the default catches the rest") {
     withRig { rig =>
-      val own = Destination(s"jobs-double-${UUID.randomUUID()}")
+      val own = Dest.of(s"jobs-double-${UUID.randomUUID()}")
       val table = Routes.to(rig.destination).to(double.name, own)
       (JobIds.counting[IO]("routed"), rig.admin.declare(own)).tupled.flatMap { case (ids, _) =>
         (rig.broker.consumer(own, settings), Client.routed(rig.broker, table, ids, rig.results)).tupled
@@ -1000,12 +1000,12 @@ abstract class JobsContract extends CatsEffectSuite {
 
   test("a table declares every destination it names and nothing else") {
     withRig { rig =>
-      val table = Routes.to(rig.destination).to(double.name, Destination("jobs-double"))
+      val table = Routes.to(rig.destination).to(double.name, Dest.of("jobs-double"))
       for {
         _ <- table.declare(rig.admin)
         one <- rig.admin.depth(rig.destination)
-        two <- rig.admin.depth(Destination("jobs-double"))
-        _ <- rig.admin.delete(Destination("jobs-double")).attempt
+        two <- rig.admin.depth(Dest.of("jobs-double"))
+        _ <- rig.admin.delete(Dest.of("jobs-double")).attempt
       } yield {
         assertEquals(table.destinations.map(_.name), Set(rig.destination.name, "jobs-double"))
         assertEquals(one.getOrElse(0L), 0L)
@@ -1015,9 +1015,9 @@ abstract class JobsContract extends CatsEffectSuite {
   }
 
   test("a task naming no route goes to the default") {
-    val table = Routes.to(Destination("jobs")).to(TaskName("other"), Destination("elsewhere"))
-    assertEquals(table.of(TaskName("unlisted")).destination, Destination("jobs"))
-    assertEquals(table.of(TaskName("other")).destination, Destination("elsewhere"))
+    val table = Routes.to(Dest.of("jobs")).to(TaskName("other"), Dest.of("elsewhere"))
+    assertEquals(table.of(TaskName("unlisted")).destination, Dest.of("jobs"))
+    assertEquals(table.of(TaskName("other")).destination, Dest.of("elsewhere"))
   }
 
   test("a job carries the form its task writes and a worker reads it back") {
@@ -1600,7 +1600,7 @@ abstract class JobsContract extends CatsEffectSuite {
       revoked <- revocations
       adjustable <- Adjustable.create[IO](2)
       ids <- JobIds.counting[IO](s"control-${rig.destination.name}")
-      control = Destination(s"${rig.destination.name}-control-$name")
+      control = Dest.of(s"${rig.destination.name}-control-$name")
       _ <- rig.admin.declare(control)
       now <- IO.realTimeInstant
       _ <- roster.announce(Presence(name, control, now))
@@ -1627,7 +1627,7 @@ abstract class JobsContract extends CatsEffectSuite {
           asking <- d.bus.ask(List(d.name), Command.Ping, 5.seconds).start
           _ <- d.desk.step.iterateUntil(_.isDefined)
           answers <- asking.joinWithNever
-          _ <- rig.admin.delete(Destination(s"${rig.destination.name}-control-alpha")).attempt
+          _ <- rig.admin.delete(Dest.of(s"${rig.destination.name}-control-alpha")).attempt
         } yield {
           assertEquals(told, true, "a present worker was not reachable")
           assertEquals(taken, Some(Command.Ping: Command))
@@ -1643,7 +1643,7 @@ abstract class JobsContract extends CatsEffectSuite {
         for {
           told <- d.bus.tell("nobody", Command.Ping)
           answers <- d.bus.ask(List("nobody"), Command.Ping, 100.millis)
-          _ <- rig.admin.delete(Destination(s"${rig.destination.name}-control-beta")).attempt
+          _ <- rig.admin.delete(Dest.of(s"${rig.destination.name}-control-beta")).attempt
         } yield {
           assertEquals(told, false)
           assertEquals(answers, Nil)
@@ -1657,7 +1657,7 @@ abstract class JobsContract extends CatsEffectSuite {
       desk(rig, "gamma").flatMap { d =>
         for {
           answers <- d.bus.ask(List(d.name), Command.Ping, 150.millis)
-          _ <- rig.admin.delete(Destination(s"${rig.destination.name}-control-gamma")).attempt
+          _ <- rig.admin.delete(Dest.of(s"${rig.destination.name}-control-gamma")).attempt
         } yield assertEquals(answers, List(Answer("gamma", None)))
       }
     }
@@ -1678,7 +1678,7 @@ abstract class JobsContract extends CatsEffectSuite {
           revoke <- d.desk.apply(Command.Revoke(JobId("absent"), terminate = false))
           shutdown <- d.desk.apply(Command.Shutdown)
           stopping <- d.adjustable.stopping
-          _ <- rig.admin.delete(Destination(s"${rig.destination.name}-control-delta")).attempt
+          _ <- rig.admin.delete(Dest.of(s"${rig.destination.name}-control-delta")).attempt
         } yield {
           assertEquals(ping, Reply.Ok: Reply)
           assertEquals(pool, Reply.Ok: Reply)
@@ -1710,7 +1710,7 @@ abstract class JobsContract extends CatsEffectSuite {
           stats <- d.desk.apply(Command.Stats)
           where <- d.desk.apply(Command.QueryJob(result.id))
           absent <- d.desk.apply(Command.QueryJob(JobId("never")))
-          _ <- rig.admin.delete(Destination(s"${rig.destination.name}-control-epsilon")).attempt
+          _ <- rig.admin.delete(Dest.of(s"${rig.destination.name}-control-epsilon")).attempt
         } yield {
           assertEquals(active, Reply.Jobs(Nil): Reply)
           assertEquals(reserved, Reply.Jobs(Nil): Reply)
@@ -1746,7 +1746,7 @@ abstract class JobsContract extends CatsEffectSuite {
           result <- rig.client.submit(echo, "one")
           _ <- d.worker.serve.use(_ => IO.sleep(150.millis))
           state <- result.state
-          _ <- rig.admin.delete(Destination(s"${rig.destination.name}-control-zeta")).attempt
+          _ <- rig.admin.delete(Dest.of(s"${rig.destination.name}-control-zeta")).attempt
         } yield assertEquals(state, JobState.Pending, "a stopped worker still ran a job")
       }
     }
@@ -1912,7 +1912,7 @@ abstract class JobsContract extends CatsEffectSuite {
 
   test("a monitor built on the feed alone agrees with inspection") {
     withRig { rig =>
-      val feedAt = Destination(s"${rig.destination.name}-events")
+      val feedAt = Dest.of(s"${rig.destination.name}-events")
       for {
         _ <- rig.admin.declare(feedAt)
         out <- (rig.broker.producer(feedAt), rig.broker.consumer(feedAt, settings)).tupled.use {
@@ -2044,7 +2044,7 @@ abstract class JobsContract extends CatsEffectSuite {
       desk(rig, "served").flatMap { d =>
         for {
           answers <- d.desk.serve.use(_ => d.bus.ask(List(d.name), Command.Ping, 10.seconds))
-          _ <- rig.admin.delete(Destination(s"${rig.destination.name}-control-served")).attempt
+          _ <- rig.admin.delete(Dest.of(s"${rig.destination.name}-control-served")).attempt
         } yield assertEquals(answers, List(Answer("served", Some(Reply.Ok: Reply))))
       }
     }
@@ -2418,7 +2418,7 @@ abstract class JobsContract extends CatsEffectSuite {
 
   test("a route a function decides is used before the table") {
     withRig { rig =>
-      val own = Destination(s"routed-${UUID.randomUUID()}")
+      val own = Dest.of(s"routed-${UUID.randomUUID()}")
       val table = Routes
         .to(rig.destination)
         .routedBy(name => if (name == double.name) Some(Route(own)) else None)

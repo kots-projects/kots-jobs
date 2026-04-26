@@ -20,7 +20,7 @@ final class PrometheusScrapeSuite extends CatsEffectSuite {
   override def munitIOTimeout: Duration = 180.seconds
 
   private val exporterPort = 19097
-  private val destination = Destination("scraped")
+  private val destination = Dest.of("scraped")
 
   private val prometheusUrl = sys.env.getOrElse("PROMETHEUS_URL", "http://127.0.0.1:9092")
 

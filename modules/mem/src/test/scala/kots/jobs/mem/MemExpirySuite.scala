@@ -13,7 +13,7 @@ import scala.concurrent.duration._
 /** A stored result is held for as long as the store was told to hold it. */
 class MemExpirySuite extends CatsEffectSuite {
 
-  private val destination = Destination("jobs")
+  private val destination = Dest.of("jobs")
   private val settings = ConsumerSettings.default.withBackoff(Backoff.none)
 
   private val echo: Task[IO, String, String] =
@@ -25,7 +25,7 @@ class MemExpirySuite extends CatsEffectSuite {
         case (producer, consumer) =>
           for {
             ids <- JobIds.counting[IO]("job")
-            result <- Client(producer, ids, store).submit(echo, "one")
+            result <- Client(producer, Dest.of("jobs"), ids, store).submit(echo, "one")
             _ <- Worker(consumer, Registry.empty[IO].register(echo), store).step
             _ <- IO.sleep(waiting)
             out <- result.poll

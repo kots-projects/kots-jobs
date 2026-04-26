@@ -8,7 +8,7 @@ import kots.messaging.{Backoff, Broker, ConsumerSettings, Destination, Entropy}
   * a message and take it back. */
 object Noop {
 
-  val destination: Destination = Destination("noop")
+  val destination: Destination = Dest.of("noop")
 
   val settings: ConsumerSettings = ConsumerSettings.default.withBackoff(Backoff.none)
 

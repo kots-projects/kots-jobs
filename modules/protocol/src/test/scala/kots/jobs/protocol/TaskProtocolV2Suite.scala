@@ -15,7 +15,7 @@ class TaskProtocolV2Suite extends FunSuite {
     JobEnvelope(JobId("j-1"), TaskName("proj.tasks.add"), Codec.utf8.encode("one"))
 
   private def received(job: JobEnvelope): Envelope[Array[Byte]] =
-    Envelope(MessageId("m-1"), TaskProtocolV2.write(job, "worker@host"), 1)
+    Envelope(MessageId("m-1"), TaskProtocolV2.write(job, "worker@host"), 1, redelivered = false)
 
   test("the headers are the ones the reference names") {
     val headers = TaskProtocolV2.write(job, "worker@host").headers
@@ -166,7 +166,7 @@ class TaskProtocolV2Suite extends FunSuite {
 
   private def withHeader(name: String, value: String): Envelope[Array[Byte]] = {
     val bare = TaskProtocolV2.write(job, "worker@host")
-    Envelope(MessageId("m"), bare.copy(headers = bare.headers.updated(name, value)), 1)
+    Envelope(MessageId("m"), bare.copy(headers = bare.headers.updated(name, value)), 1, redelivered = false)
   }
 
   test("a foreign message with a future eta is held until then") {
@@ -205,18 +205,18 @@ class TaskProtocolV2Suite extends FunSuite {
 
   test("a message with no identity is a parse failure naming the field") {
     val bare = TaskProtocolV2.write(job, "worker@host")
-    val without = Envelope(MessageId("m"), bare.copy(headers = bare.headers - "id"), 1)
+    val without = Envelope(MessageId("m"), bare.copy(headers = bare.headers - "id"), 1, redelivered = false)
     assertEquals(TaskProtocolV2.read(without), Left(JobFailure.Malformed("id")))
   }
 
   test("a body that is not the reference's shape is refused rather than guessed") {
     val bare = TaskProtocolV2.write(job, "worker@host")
-    val broken = Envelope(MessageId("m"), bare.copy(payload = "not json".getBytes(UTF_8)), 1)
+    val broken = Envelope(MessageId("m"), bare.copy(payload = "not json".getBytes(UTF_8)), 1, redelivered = false)
     assertEquals(
       TaskProtocolV2.read(broken).left.map(_.getClass),
       Left(classOf[JobFailure.Undecodable]),
     )
-    val wrong = Envelope(MessageId("m"), bare.copy(payload = "{}".getBytes(UTF_8)), 1)
+    val wrong = Envelope(MessageId("m"), bare.copy(payload = "{}".getBytes(UTF_8)), 1, redelivered = false)
     assertEquals(
       TaskProtocolV2.read(wrong).left.map(_.getClass),
       Left(classOf[JobFailure.Undecodable]),

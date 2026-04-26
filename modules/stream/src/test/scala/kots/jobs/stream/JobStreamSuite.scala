@@ -13,7 +13,7 @@ import scala.concurrent.duration._
 /** The same jobs, seen as a stream. */
 class JobStreamSuite extends CatsEffectSuite {
 
-  private val destination = Destination("streamed")
+  private val destination = Dest.of("streamed")
   private val settings = ConsumerSettings.default.withBackoff(Backoff.none)
 
   private val double: Task[IO, Int, Int] =

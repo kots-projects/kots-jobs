@@ -16,7 +16,7 @@ class EmbeddedCompatSuite extends FunSuite {
   private val task = TaskName("proj.compat.add")
 
   private def received(job: JobEnvelope): Envelope[Array[Byte]] =
-    Envelope(MessageId("m"), TaskProtocolV2.write(job, "kots@here"), 1)
+    Envelope(MessageId("m"), TaskProtocolV2.write(job, "kots@here"), 1, redelivered = false)
 
   private def step(name: String, id: String): Step =
     Step(JobId(id), TaskName(name), Some("""[1]""".getBytes(UTF_8)), TaskProtocolV2.contentType)

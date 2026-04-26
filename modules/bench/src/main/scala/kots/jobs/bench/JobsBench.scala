@@ -12,7 +12,6 @@ import scala.concurrent.duration._
   * It reports; nothing here asserts a number. */
 object JobsBench extends IOApp {
 
-  private val destination = Destination("bench")
   private val settings = ConsumerSettings.default.withBackoff(Backoff.none)
   private val jobs = 2000
 
@@ -29,7 +28,7 @@ object JobsBench extends IOApp {
     } yield println(f"$what%-34s ${took.toMillis}%6d ms  $each%8d ns each")
 
   private val throughJobs: IO[Unit] =
-    MemJobs.create[IO].flatMap { case (broker, store) =>
+    (IO.fromEither(Destination.parse("bench")), MemJobs.create[IO]).tupled.flatMap { case (destination, (broker, store)) =>
       (broker.producer(destination), broker.consumer(destination, settings)).tupled.use {
         case (producer, consumer) =>
           val worker = Worker(consumer, Registry.empty[IO].register(noop), store)
@@ -46,7 +45,7 @@ object JobsBench extends IOApp {
     List.range(0, jobs).traverse_(n => IO.pure(s"job-$n").start.flatMap(_.joinWithNever))
 
   private val throughQueue: IO[Unit] =
-    MemJobs.create[IO].flatMap { case (broker, _) =>
+    (IO.fromEither(Destination.parse("bench")), MemJobs.create[IO]).tupled.flatMap { case (destination, (broker, _)) =>
       (broker.producer(destination), broker.consumer(destination, settings)).tupled.use {
         case (producer, consumer) =>
           List.range(0, jobs).traverse_(n =>

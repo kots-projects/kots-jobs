@@ -212,14 +212,6 @@ final class Client[F[_]] private (
 
 object Client {
 
-  /** A client publishing everything to one destination. */
-  def apply[F[_]: Temporal](
-    producer: Producer[F, Array[Byte]],
-    ids: JobIds[F],
-    store: Cache[F, JobId, JobRecord],
-  ): Client[F] =
-    apply(producer, Destination("jobs"), ids, store)
-
   def apply[F[_]: Temporal](
     producer: Producer[F, Array[Byte]],
     destination: Destination,

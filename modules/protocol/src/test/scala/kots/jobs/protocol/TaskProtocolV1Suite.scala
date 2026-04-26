@@ -18,7 +18,7 @@ class TaskProtocolV1Suite extends FunSuite {
         Map.empty,
         None,
       ),
-      1,
+      1, redelivered = false,
     )
 
   test("a message with an eta is held until then") {

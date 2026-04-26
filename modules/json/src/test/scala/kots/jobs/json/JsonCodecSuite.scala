@@ -23,7 +23,7 @@ class JsonCodecSuite extends CatsEffectSuite {
   private implicit val pricedDecoder: Decoder[Priced] =
     Decoder.forProduct2("id", "pence")(Priced.apply)
 
-  private val destination = Destination("json")
+  private val destination = Dest.of("json")
   private val settings = ConsumerSettings.default.withBackoff(Backoff.none)
 
   private val price: Task[IO, Order, Priced] =

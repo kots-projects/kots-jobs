@@ -63,11 +63,11 @@ class CrossExecutionSuite extends CatsEffectSuite {
     )
     (ourBroker, peerBroker(name)).tupled.use { case (mine, theirs) =>
       for {
-        _ <- mine.admin.declare(Destination(name))
-        _ <- mine.producer(Destination(name)).use(_.send(TaskProtocolV2.write(job, "kots@here")))
+        _ <- mine.admin.declare(Dest.of(name))
+        _ <- mine.producer(Dest.of(name)).use(_.send(TaskProtocolV2.write(job, "kots@here")))
         read <- IO.blocking(theirs.receive(name, Duration.ofSeconds(20)))
         _ <- IO.blocking(read.ifPresent(m => theirs.done(m)))
-        _ <- mine.admin.delete(Destination(name)).attempt
+        _ <- mine.admin.delete(Dest.of(name)).attempt
       } yield {
         val message = read.orElseThrow(() => new AssertionError("the peer received nothing"))
         assertEquals(message.task(), "proj.compat.add", "the peer read a different task name")
@@ -99,13 +99,13 @@ class CrossExecutionSuite extends CatsEffectSuite {
     val settings = ConsumerSettings.default.withBackoff(Backoff.none)
     (ourBroker, peerBroker(name)).tupled.use { case (mine, theirs) =>
       for {
-        _ <- mine.admin.declare(Destination(name))
+        _ <- mine.admin.declare(Dest.of(name))
         message <- IO.blocking(protocol.message(peerTask, name))
         _ <- IO.blocking(theirs.send(message, name))
         taken <- mine
-          .consumer(Destination(name), settings)
+          .consumer(Dest.of(name), settings)
           .use(consumer => Compat.receiveWithin(consumer, 20.seconds))
-        _ <- mine.admin.delete(Destination(name)).attempt
+        _ <- mine.admin.delete(Dest.of(name)).attempt
       } yield {
         val envelope = taken.getOrElse(fail("this project received nothing from the peer"))
         val read = TaskProtocolV2.read(envelope).getOrElse(fail("this project could not read it"))
@@ -137,18 +137,18 @@ class CrossExecutionSuite extends CatsEffectSuite {
     val settings = ConsumerSettings.default.withBackoff(Backoff.none)
     (ourBroker, peerBroker(name)).tupled.use { case (mine, theirs) =>
       for {
-        _ <- mine.admin.declare(Destination(name))
+        _ <- mine.admin.declare(Dest.of(name))
         message <- IO.blocking(protocol.message(peerTask, name))
         _ <- IO.blocking(theirs.send(message, name))
         taken <- mine
-          .consumer(Destination(name), settings)
+          .consumer(Dest.of(name), settings)
           .use(consumer => Compat.receiveWithin(consumer, 20.seconds))
         sum <- IO.fromOption(
           taken
             .flatMap(TaskProtocolV2.read(_).toOption)
             .map(job => Compat.sum(new String(job.args, UTF_8)))
         )(new AssertionError("nothing arrived to run"))
-        _ <- mine.admin.delete(Destination(name)).attempt
+        _ <- mine.admin.delete(Dest.of(name)).attempt
       } yield assertEquals(sum, 15, "the job did not run on the peer's own arguments")
     }
   }

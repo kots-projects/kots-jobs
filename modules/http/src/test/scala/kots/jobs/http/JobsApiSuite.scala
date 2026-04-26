@@ -25,7 +25,7 @@ class JobsApiSuite extends CatsEffectSuite {
     Task.of(TaskName("echo"), Codec.utf8, Codec.utf8)(IO.pure)
 
   private val registry = Registry.empty[IO].register(echo)
-  private val destination = Destination("api")
+  private val destination = Dest.of("api")
 
   private lazy val pair: KeyPair = {
     val generator = KeyPairGenerator.getInstance("RSA")
@@ -84,7 +84,7 @@ class JobsApiSuite extends CatsEffectSuite {
           byStamp <- MemCache.of[IO, Stamp, Revocation]
           roster = Roster(presences)
           now <- IO.realTimeInstant
-          _ <- roster.announce(Presence("alpha", Destination("alpha-control"), now))
+          _ <- roster.announce(Presence("alpha", Dest.of("alpha-control"), now))
           client = Client(producer, destination, ids, store)
           api = JobsApi(
             client,

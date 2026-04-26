@@ -59,15 +59,15 @@ class WorkerCrossSuite extends CatsEffectSuite {
     val kept = new HeldBackend
     (ourBroker, peerBroker(name)).tupled.use { case (mine, theirs) =>
       for {
-        _ <- mine.admin.declare(Destination(name))
+        _ <- mine.admin.declare(Dest.of(name))
         _ <- mine
-          .producer(Destination(name))
+          .producer(Dest.of(name))
           .use(_.send(TaskProtocolV2.write(published(id, "proj.compat.add", "[2,3,4]"), "kots@here")))
         ran <- IO.blocking {
           val worker = new Worker(theirs, kept, PeerWorker.registry)
           worker.once(name, Duration.ofSeconds(20))
         }
-        _ <- mine.admin.delete(Destination(name)).attempt
+        _ <- mine.admin.delete(Dest.of(name)).attempt
       } yield {
         assert(ran.isPresent, "the peer's worker ran nothing")
         assertEquals(ran.get().id(), id)
@@ -102,10 +102,10 @@ class WorkerCrossSuite extends CatsEffectSuite {
     )
     (ourBroker, peerBroker(name)).tupled.use { case (mine, theirs) =>
       for {
-        _ <- mine.admin.declare(Destination(name))
+        _ <- mine.admin.declare(Dest.of(name))
         _ <- IO.blocking(theirs.send(protocol.message(peerTask, name), name))
         taken <- mine
-          .consumer(Destination(name), settings)
+          .consumer(Dest.of(name), settings)
           .use(consumer => Compat.receiveWithin(consumer, 20.seconds))
         job <- IO.fromOption(taken.flatMap(TaskProtocolV2.read(_).toOption))(
           new AssertionError("this project received nothing from the peer")
@@ -118,7 +118,7 @@ class WorkerCrossSuite extends CatsEffectSuite {
         record = JobRecord.succeeded(job.id, job.task, 1, adds.result.encode(answer))
         stored = ResultProtocol.write(record, Instant.parse("2026-09-20T12:00:00Z"))
         theirRead <- IO.blocking(new io.celery4j.result.JsonResults().decode(stored.getBytes(UTF_8)))
-        _ <- mine.admin.delete(Destination(name)).attempt
+        _ <- mine.admin.delete(Dest.of(name)).attempt
       } yield {
         assertEquals(answer, 11L, "this project's worker computed the wrong answer")
         assertEquals(theirRead.id(), id)
@@ -134,12 +134,12 @@ class WorkerCrossSuite extends CatsEffectSuite {
     val kept = new HeldBackend
     (ourBroker, peerBroker(name)).tupled.use { case (mine, theirs) =>
       for {
-        _ <- mine.admin.declare(Destination(name))
+        _ <- mine.admin.declare(Dest.of(name))
         _ <- mine
-          .producer(Destination(name))
+          .producer(Dest.of(name))
           .use(_.send(TaskProtocolV2.write(published(id, "proj.compat.refuses", "[1]"), "kots@here")))
         _ <- IO.blocking(new Worker(theirs, kept, PeerWorker.registry).once(name, Duration.ofSeconds(20)))
-        _ <- mine.admin.delete(Destination(name)).attempt
+        _ <- mine.admin.delete(Dest.of(name)).attempt
       } yield {
         val stored = kept.written(id).getOrElse(fail("the peer stored nothing for a failed job"))
         val read = ResultProtocol

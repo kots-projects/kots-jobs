@@ -20,17 +20,20 @@ final class LeaseLossSuite extends CatsEffectSuite {
       results <- MemCache.of[IO, JobId, JobRecord]
       job = JobEnvelope(JobId("j-1"), slow.name, Codecs.text.encode("x"), options)
       delivery = new Delivery[IO, Array[Byte]] {
-        val envelope: Envelope[Array[Byte]] = Envelope(MessageId("m-1"), job.message, 1)
+        val envelope: Envelope[Array[Byte]] = Envelope(MessageId("m-1"), job.message, 1, redelivered = false)
         def ack: IO[Unit] = seen.update(_ :+ "ack")
         def reject: IO[Unit] = seen.update(_ :+ "reject")
         def release: IO[Unit] = seen.update(_ :+ "release")
         def deadLetter: IO[Unit] = seen.update(_ :+ "deadLetter")
         def extend(by: FiniteDuration): IO[Unit] = IO.raiseError(new RuntimeException("lost"))
+        def lost: Option[IO[Unit]] = None
       }
       consumer = new Consumer[IO, Array[Byte]] {
         def receive: IO[Option[Delivery[IO, Array[Byte]]]] = IO.pure(Some(delivery))
         def receiveBatch(max: Int): IO[List[Delivery[IO, Array[Byte]]]] = IO.pure(Nil)
         def ackAll(deliveries: List[Delivery[IO, Array[Byte]]]): IO[Unit] = IO.unit
+        def rejectAll(deliveries: List[Delivery[IO, Array[Byte]]]): IO[Unit] = IO.unit
+        def releaseAll(deliveries: List[Delivery[IO, Array[Byte]]]): IO[Unit] = IO.unit
         def extendAll(deliveries: List[Delivery[IO, Array[Byte]]], by: FiniteDuration): IO[Unit] =
           IO.unit
       }

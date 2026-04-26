@@ -90,7 +90,7 @@ class HardeningSuite extends CatsEffectSuite {
     ConsumerSettings.default.withBackoff(Backoff.none).withLease(lease)
 
   test("a job in flight when the broker goes away comes back and is not lost") {
-    val destination = Destination(s"hardening-${UUID.randomUUID()}")
+    val destination = Dest.of(s"hardening-${UUID.randomUUID()}")
     val namespace = s"hardening-${UUID.randomUUID()}"
     val results = store(namespace)
     Ref.of[IO, Int](0).flatMap { runs =>
@@ -123,7 +123,7 @@ class HardeningSuite extends CatsEffectSuite {
   }
 
   test("a job the broker takes back is run again and ends recorded once") {
-    val destination = Destination(s"hardening-${UUID.randomUUID()}")
+    val destination = Dest.of(s"hardening-${UUID.randomUUID()}")
     val namespace = s"hardening-${UUID.randomUUID()}"
     val results = store(namespace)
     Ref.of[IO, Int](0).flatMap { runs =>
@@ -155,7 +155,7 @@ class HardeningSuite extends CatsEffectSuite {
   }
 
   test("a result that cannot be stored fails loudly and is not reported done") {
-    val destination = Destination(s"hardening-${UUID.randomUUID()}")
+    val destination = Dest.of(s"hardening-${UUID.randomUUID()}")
     val failing = new Cache[IO, JobId, JobRecord] {
       def get(key: JobId): IO[Option[JobRecord]] = IO.pure(None)
       def put(key: JobId, value: JobRecord): IO[Unit] =
@@ -200,7 +200,7 @@ class HardeningSuite extends CatsEffectSuite {
   }
 
   test("a job whose hold cannot be renewed is stopped rather than left to finish") {
-    val destination = Destination(s"hardening-${UUID.randomUUID()}")
+    val destination = Dest.of(s"hardening-${UUID.randomUUID()}")
     val namespace = s"hardening-${UUID.randomUUID()}"
     val results = store(namespace)
     (Ref.of[IO, Boolean](false), Ref.of[IO, Boolean](false)).tupled.flatMap {
