@@ -17,65 +17,72 @@ object Limits {
   val none: Limits = Limits(Map.empty, Map.empty, Map.empty)
 }
 
+/** Everything a running worker has been told, read and changed in one step. */
+private[jobs] final case class Told(
+  limits: Limits,
+  events: Boolean,
+  stopped: Boolean,
+  size: Int,
+  started: Map[TaskName, FiniteDuration],
+) {
+
+  /** Reserves the next start of a paced task and says how long to wait. */
+  def pace(task: TaskName, now: FiniteDuration): (Told, FiniteDuration) =
+    limits.rate.get(task).fold((this, Duration.Zero: FiniteDuration)) { rate =>
+      val spacing = FiniteDuration((1e9d / (rate max 0.000001d)).toLong max 1L, NANOSECONDS)
+      val at = started.get(task).map(_ + spacing).filter(_ > now).getOrElse(now)
+      (copy(started = started.updated(task, at)), at - now)
+    }
+}
+
 /** The settings a running worker will change when it is told to. */
 final class Adjustable[F[_]] private (
-  private[jobs] val limits: Ref[F, Limits],
-  private[jobs] val events: Ref[F, Boolean],
-  private[jobs] val stopped: Ref[F, Boolean],
-  private[jobs] val pool: Semaphore[F],
-  private[jobs] val size: Ref[F, Int],
-  private[jobs] val gate: Ref[F, Map[TaskName, FiniteDuration]],
+  told: Ref[F, Told],
+  pool: Semaphore[F],
 )(implicit F: Temporal[F]) {
 
   /** Waits until this task may start again, where it was given a rate. */
   def paced(task: TaskName): F[Unit] =
-    limits.get.map(_.rate.get(task)).flatMap {
-      case None => F.unit
-      case Some(rate) =>
-        val spacing = FiniteDuration((1e9d / (rate max 0.000001d)).toLong max 1L, NANOSECONDS)
-        F.monotonic
-          .flatMap(now =>
-            gate.modify { held =>
-              val at = held.get(task).filter(_ > now).getOrElse(now)
-              (held.updated(task, at + spacing), at - now)
-            }
-          )
-          .flatMap(wait => if (wait > Duration.Zero) F.sleep(wait) else F.unit)
-    }
+    F.monotonic
+      .flatMap(now => told.modify(_.pace(task, now)))
+      .flatMap(wait => F.sleep(wait).whenA(wait > Duration.Zero))
 
-  def currentLimits: F[Limits] = limits.get
+  def currentLimits: F[Limits] = told.get.map(_.limits)
 
-  def eventsEnabled: F[Boolean] = events.get
+  def eventsEnabled: F[Boolean] = told.get.map(_.events)
 
-  def poolSize: F[Int] = size.get
+  def poolSize: F[Int] = told.get.map(_.size)
 
-  def enableEvents(enabled: Boolean): F[Unit] = events.set(enabled)
+  def enableEvents(enabled: Boolean): F[Unit] = told.update(_.copy(events = enabled))
 
-  def stop: F[Unit] = stopped.set(true)
+  def stop: F[Unit] = told.update(_.copy(stopped = true))
 
-  def stopping: F[Boolean] = stopped.get
+  def stopping: F[Boolean] = told.get.map(_.stopped)
 
   def rateLimit(task: TaskName, perSecond: Option[Double]): F[Unit] =
-    limits.update(held =>
-      held.copy(rate = perSecond.fold(held.rate - task)(value => held.rate.updated(task, value)))
-    )
+    told.update { held =>
+      val rate = perSecond.fold(held.limits.rate - task)(value => held.limits.rate.updated(task, value))
+      held.copy(limits = held.limits.copy(rate = rate))
+    }
 
   def timeLimit(
     task: TaskName,
     soft: Option[FiniteDuration],
     hard: Option[FiniteDuration],
   ): F[Unit] =
-    limits.update(held =>
-      held.copy(
-        soft = soft.fold(held.soft - task)(value => held.soft.updated(task, value)),
-        hard = hard.fold(held.hard - task)(value => held.hard.updated(task, value)),
+    told.update { held =>
+      held.copy(limits =
+        held.limits.copy(
+          soft = soft.fold(held.limits.soft - task)(value => held.limits.soft.updated(task, value)),
+          hard = hard.fold(held.limits.hard - task)(value => held.limits.hard.updated(task, value)),
+        )
       )
-    )
+    }
 
   /** Grows or shrinks how many jobs may run at once, without a restart. */
   def resize(fibers: Int): F[Unit] = {
     val wanted = fibers max 1
-    size.getAndSet(wanted).flatMap { before =>
+    told.modify(held => (held.copy(size = wanted), held.size)).flatMap { before =>
       val difference = wanted - before
       if (difference > 0) pool.releaseN(difference.toLong)
       else if (difference < 0) pool.acquireN(-difference.toLong)
@@ -90,12 +97,8 @@ final class Adjustable[F[_]] private (
 object Adjustable {
 
   def create[F[_]: Temporal](fibers: Int): F[Adjustable[F]] =
-    for {
-      limits <- Ref.of[F, Limits](Limits.none)
-      events <- Ref.of[F, Boolean](true)
-      stopped <- Ref.of[F, Boolean](false)
-      size <- Ref.of[F, Int](fibers max 1)
-      pool <- Semaphore[F]((fibers max 1).toLong)
-      gate <- Ref.of[F, Map[TaskName, FiniteDuration]](Map.empty)
-    } yield new Adjustable(limits, events, stopped, pool, size, gate)
+    (
+      Ref.of[F, Told](Told(Limits.none, events = true, stopped = false, fibers max 1, Map.empty)),
+      Semaphore[F]((fibers max 1).toLong),
+    ).mapN(new Adjustable(_, _))
 }

@@ -29,4 +29,18 @@ class AdjustableSuite extends CatsEffectSuite {
         assertEquals(unrated, Duration.Zero)
       }
   }
+
+  test("a rate changed between two jobs spaces the next by the new rate") {
+    TestControl
+      .executeEmbed(for {
+        adjustable <- Adjustable.create[IO](2)
+        _ <- adjustable.rateLimit(echo, Some(1.0d))
+        _ <- adjustable.paced(echo)
+        started <- IO.monotonic
+        _ <- adjustable.rateLimit(echo, Some(10.0d))
+        _ <- adjustable.paced(echo)
+        paced <- IO.monotonic
+      } yield paced - started)
+      .assertEquals(100.millis)
+  }
 }
