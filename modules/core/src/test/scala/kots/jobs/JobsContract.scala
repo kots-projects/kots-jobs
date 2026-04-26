@@ -851,16 +851,16 @@ abstract class JobsContract extends CatsEffectSuite {
 
   test("a running job told to stop is stopped and recorded revoked") {
     withRig { rig =>
-      (Ref.of[IO, Boolean](false), revocations).tupled.flatMap { case (cleaned, revoked) =>
+      (Ref.of[IO, Boolean](false), revocations, IO.deferred[Unit]).tupled.flatMap { case (cleaned, revoked, began) =>
         val endless: Task[IO, String, String] =
           Task.of(TaskName("endless"), Codecs.text, Codecs.text)(value =>
-            IO.sleep(1.hour).as(value).onCancel(cleaned.set(true))
+            began.complete(()) *> IO.sleep(1.hour).as(value).onCancel(cleaned.set(true))
           )
         for {
           result <- rig.client.submit(endless, "one")
           worker <- Worker.overseen(rig.consumer, registry.register(endless), rig.results, revoked)
           running <- worker.step.start
-          _ <- IO.sleep(60.millis)
+          _ <- began.get
           active <- worker.state.traverse(_.active)
           stopped <- worker.state.traverse(_.terminate(result.id))
           _ <- running.join
