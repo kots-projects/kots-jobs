@@ -78,6 +78,7 @@ object ControlBus {
 
   private[jobs] val requestHeader = "control-request"
   private[jobs] val pollEvery = 10.millis
+  private[jobs] val answerWithin = 30.seconds
 
   private[jobs] def key(request: JobId, worker: String): String =
     s"${request.value}:$worker"
@@ -109,7 +110,7 @@ final class ControlDesk[F[_]] private (
       consumer.receive.flatMap(_.flatTraverse(handle))
     }
 
-  /** Answers commands until released. */
+  /** Answers commands until released; one being answered is finished. */
   def serve: Resource[F, Unit] =
     Resource
       .make(
@@ -117,12 +118,12 @@ final class ControlDesk[F[_]] private (
           broker
             .consumer(control, ConsumerSettings.default)
             .use(consumer =>
-              consumer.receive
-                .flatMap {
-                  case Some(delivery) => handle(delivery).void
-                  case None => F.sleep(ControlBus.pollEvery)
+              F.uncancelable(poll =>
+                poll(consumer.receive).flatMap {
+                  case Some(delivery) => F.timeoutTo(handle(delivery).void, ControlBus.answerWithin, F.unit)
+                  case None => poll(F.sleep(ControlBus.pollEvery))
                 }
-                .foreverM[Unit]
+              ).foreverM[Unit]
             )
         )
       )(_.cancel)

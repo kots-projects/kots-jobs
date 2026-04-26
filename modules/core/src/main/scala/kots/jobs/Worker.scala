@@ -68,17 +68,18 @@ final class Worker[F[_]] private (
 
   /** Runs jobs until released; a release lets what is in flight finish. */
   def serve: Resource[F, Unit] =
-    Resource.eval(Ref.of[F, Boolean](true)).flatMap { running =>
+    Resource.eval(F.deferred[Unit]).flatMap { released =>
       def loop: F[Unit] =
-        running.get.flatMap {
-          case false => F.unit
-          case true =>
+        released.tryGet.flatMap {
+          case Some(_) => F.unit
+          case None =>
             adjustable.fold(F.pure(false))(_.stopping).flatMap {
               case true => F.unit
               case false =>
                 held(step).flatMap {
                   case Some(_) => loop
-                  case None => F.sleep(settings.pollEvery) *> loop
+                  case None =>
+                    F.race(released.get, F.sleep(settings.pollEvery)).flatMap(_.fold(_ => F.unit, _ => loop))
                 }
             }
         }
@@ -87,7 +88,7 @@ final class Worker[F[_]] private (
 
       Resource
         .make(List.fill(settings.concurrency max 1)(loop).traverse(F.start))(fibers =>
-          running.set(false) *> drain(fibers)
+          released.complete(()) *> drain(fibers)
         )
         .void
     }
