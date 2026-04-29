@@ -99,6 +99,24 @@ final class WorkerState[F[_]] private (
       Books(held.reserved - job.id, held.active - job.id, counted)
     }
 
+  /** Lets go of a job held but not finished; it was not received after all. */
+  private[jobs] def handBack(job: JobEnvelope): F[Unit] =
+    books.update { held =>
+      if (!held.reserved.contains(job.id) && !held.active.contains(job.id)) held
+      else {
+        val c = held.counts
+        val left = c.byTask.getOrElse(job.task, 0L) - 1
+        held.copy(
+          reserved = held.reserved - job.id,
+          active = held.active - job.id,
+          counts = c.copy(
+            received = c.received - 1,
+            byTask = if (left > 0) c.byTask.updated(job.task, left) else c.byTask - job.task,
+          ),
+        )
+      }
+    }
+
   /** Stops a running job if this worker is the one holding it. */
   def terminate(id: JobId): F[Boolean] =
     books.get.flatMap(_.active.get(id).traverse(_.terminate.complete(()))).map(_.isDefined)

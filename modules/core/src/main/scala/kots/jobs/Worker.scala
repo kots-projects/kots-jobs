@@ -159,9 +159,10 @@ final class Worker[F[_]] private (
     }
 
   private def run(job: JobEnvelope): F[Settlement] =
-    state.traverse_(_.reserve(job)) *>
-      say(JobEvent.Received(job.id, job.task, name, _)) *>
-      decide(job)
+    F.guarantee(
+      state.traverse_(_.reserve(job)) *> say(JobEvent.Received(job.id, job.task, name, _)) *> decide(job),
+      state.traverse_(_.handBack(job)),
+    )
 
   private def decide(job: JobEnvelope): F[Settlement] =
     F.realTime.flatMap { now =>
