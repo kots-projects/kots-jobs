@@ -8,9 +8,9 @@ import kots.messaging.Envelope
 /** The worker's jobs as a stream, and a sink that publishes them. */
 object JobStream {
 
-  /** Every job a worker takes; its consumer's receive does the waiting. */
+  /** Every job a worker takes; an empty receive rests for its poll interval. */
   def jobs[F[_]](worker: Worker[F]): Stream[F, Envelope[Array[Byte]]] =
-    Stream.repeatEval(worker.step).unNone
+    Stream.repeatEval(worker.next).unNone
 
   /** Every job a worker takes until its destination is empty. */
   def drained[F[_]](worker: Worker[F]): Stream[F, Envelope[Array[Byte]]] =

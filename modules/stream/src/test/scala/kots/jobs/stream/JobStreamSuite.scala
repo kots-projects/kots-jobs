@@ -99,6 +99,24 @@ class JobStreamSuite extends CatsEffectSuite {
       .assertEquals((Vector(1, 2, 3), 10.seconds))
   }
 
+  test("a running stream on a receive that never waits rests between empty receives") {
+    for {
+      calls <- IO.ref(0)
+      store <- MemCache.of[IO, JobId, JobRecord]
+      empty = new kots.messaging.Consumer[IO, Array[Byte]] {
+        def receive: IO[Option[kots.messaging.Delivery[IO, Array[Byte]]]] = calls.update(_ + 1).as(None)
+        def receiveBatch(max: Int): IO[List[kots.messaging.Delivery[IO, Array[Byte]]]] = IO.pure(Nil)
+        def ackAll(deliveries: List[kots.messaging.Delivery[IO, Array[Byte]]]): IO[Unit] = IO.unit
+        def rejectAll(deliveries: List[kots.messaging.Delivery[IO, Array[Byte]]]): IO[Unit] = IO.unit
+        def releaseAll(deliveries: List[kots.messaging.Delivery[IO, Array[Byte]]]): IO[Unit] = IO.unit
+        def extendAll(deliveries: List[kots.messaging.Delivery[IO, Array[Byte]]], by: FiniteDuration): IO[Unit] =
+          IO.unit
+      }
+      _ <- JobStream.jobs(Worker(empty, registry, store)).interruptAfter(200.millis).compile.drain
+      made <- calls.get
+    } yield assert(made <= 30, s"$made receives in 200 ms of a 10 ms rest")
+  }
+
   test("the core still depends on no streaming library") {
     IO(assert(Codec.utf8.encode("one").nonEmpty))
   }

@@ -56,6 +56,10 @@ final class Worker[F[_]] private (
   def step: F[Option[Envelope[Array[Byte]]]] =
     consumer.receive.flatMap(_.traverse(settle))
 
+  /** Takes one job, or rests for the poll interval when there was none. */
+  def next: F[Option[Envelope[Array[Byte]]]] =
+    step.flatTap(taken => F.sleep(settings.pollEvery).whenA(taken.isEmpty))
+
   /** Takes jobs until the destination is empty. */
   def drain: F[Int] = {
     def loop(taken: Int): F[Int] =
