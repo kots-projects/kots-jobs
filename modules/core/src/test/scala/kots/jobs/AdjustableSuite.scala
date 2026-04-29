@@ -86,6 +86,18 @@ class AdjustableSuite extends CatsEffectSuite {
       .assertEquals(10.seconds)
   }
 
+  test("a shrink cut off while jobs hold the pool keeps the size it had") {
+    TestControl
+      .executeEmbed(for {
+        adjustable <- Adjustable.create[IO](2)
+        _ <- List.fill(2)(adjustable.within(IO.never[Unit])).traverse(_.start)
+        _ <- IO.sleep(1.second)
+        _ <- adjustable.resize(1).timeoutTo(1.second, IO.unit)
+        size <- adjustable.poolSize
+      } yield size)
+      .assertEquals(2)
+  }
+
   test("a rate change landing as a wait ends re-paces that job, never doubling a start") {
     val told = Told(Limits.none, events = true, stopped = false, 3, Map.empty, Map.empty, Map.empty)
       .rated(echo, Some(0.1d))

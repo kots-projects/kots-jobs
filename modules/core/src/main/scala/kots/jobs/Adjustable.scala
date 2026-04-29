@@ -118,11 +118,14 @@ final class Adjustable[F[_]] private (
   /** Grows or shrinks how many jobs may run at once, without a restart. */
   def resize(fibers: Int): F[Unit] = {
     val wanted = fibers max 1
-    told.modify(held => (held.copy(size = wanted), held.size)).flatMap { before =>
-      val difference = wanted - before
-      if (difference > 0) pool.releaseN(difference.toLong)
-      else if (difference < 0) pool.acquireN(-difference.toLong)
-      else F.unit
+    F.uncancelable { poll =>
+      told.modify(held => (held.copy(size = wanted), held.size)).flatMap { before =>
+        val difference = wanted - before
+        if (difference > 0) pool.releaseN(difference.toLong)
+        else if (difference < 0)
+          F.onCancel(poll(pool.acquireN(-difference.toLong)), told.update(held => held.copy(size = held.size - difference)))
+        else F.unit
+      }
     }
   }
 
