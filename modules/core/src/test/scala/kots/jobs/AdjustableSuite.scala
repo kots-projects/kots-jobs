@@ -43,4 +43,75 @@ class AdjustableSuite extends CatsEffectSuite {
       } yield paced - started)
       .assertEquals(100.millis)
   }
+
+  test("a raised rate moves a job already waiting to the new spacing") {
+    TestControl
+      .executeEmbed(for {
+        adjustable <- Adjustable.create[IO](2)
+        _ <- adjustable.rateLimit(echo, Some(0.1d))
+        _ <- adjustable.paced(echo)
+        waiting <- (IO.sleep(1.second) *> adjustable.paced(echo) *> IO.monotonic).start
+        _ <- IO.sleep(2.seconds)
+        _ <- adjustable.rateLimit(echo, Some(10.0d))
+        begun <- waiting.joinWithNever
+      } yield begun)
+      .assertEquals(2.seconds)
+  }
+
+  test("a lowered rate holds a job already waiting to the new spacing") {
+    TestControl
+      .executeEmbed(for {
+        adjustable <- Adjustable.create[IO](2)
+        _ <- adjustable.rateLimit(echo, Some(10.0d))
+        _ <- adjustable.paced(echo)
+        waiting <- (adjustable.paced(echo) *> IO.monotonic).start
+        _ <- IO.sleep(50.millis)
+        _ <- adjustable.rateLimit(echo, Some(0.1d))
+        begun <- waiting.joinWithNever
+      } yield begun)
+      .assertEquals(10.seconds)
+  }
+
+  test("a rate change on another task leaves a waiting job in its slot") {
+    TestControl
+      .executeEmbed(for {
+        adjustable <- Adjustable.create[IO](2)
+        _ <- adjustable.rateLimit(echo, Some(0.1d))
+        _ <- adjustable.paced(echo)
+        waiting <- (adjustable.paced(echo) *> IO.monotonic).start
+        _ <- IO.sleep(2.seconds)
+        _ <- adjustable.rateLimit(double, Some(10.0d))
+        begun <- waiting.joinWithNever
+      } yield begun)
+      .assertEquals(10.seconds)
+  }
+
+  test("a rate change landing as a wait ends re-paces that job, never doubling a start") {
+    val told = Told(Limits.none, events = true, stopped = false, 3, Map.empty, Map.empty, Map.empty)
+      .rated(echo, Some(0.1d))
+    val (first, _) = told.pace(echo, Duration.Zero)
+    val (second, slot) = first.pace(echo, 1.second)
+    val (third, _) = second.pace(echo, 1.second)
+    val changed = third.rated(echo, Some(10.0d))
+    val (arrival, arrived) = changed.arrive(echo, 10.seconds, slot.map(_._2).getOrElse(-1L))
+    val (again, waits) = arrival.pace(echo, 10.seconds)
+    val (_, next) = again.pace(echo, 10.seconds)
+    assertEquals(arrived, false)
+    assertEquals(waits, None)
+    assertEquals(next.map(_._1), Some(10100.millis))
+  }
+
+  test("a job whose wait ends keeps the spacing for the next after a change") {
+    TestControl
+      .executeEmbed(for {
+        adjustable <- Adjustable.create[IO](2)
+        _ <- adjustable.rateLimit(echo, Some(1.0d))
+        _ <- adjustable.paced(echo)
+        _ <- adjustable.paced(echo)
+        _ <- adjustable.rateLimit(echo, Some(2.0d))
+        _ <- adjustable.paced(echo)
+        begun <- IO.monotonic
+      } yield begun)
+      .assertEquals(1500.millis)
+  }
 }
