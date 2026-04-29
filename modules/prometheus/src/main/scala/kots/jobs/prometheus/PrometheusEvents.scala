@@ -46,6 +46,7 @@ object PrometheusEvents {
             case e: JobEvent.WorkerOnline => heartbeats.labelValues(e.worker).inc()
             case e: JobEvent.WorkerHeartbeat => heartbeats.labelValues(e.worker).inc()
             case _: JobEvent.WorkerOffline => ()
+            case _: JobEvent.WorkerFault => ()
           }
         }
     }

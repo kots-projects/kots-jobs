@@ -30,6 +30,9 @@ object JobEvent {
   final case class WorkerOnline(worker: String, at: Instant) extends JobEvent
   final case class WorkerHeartbeat(worker: String, at: Instant) extends JobEvent
   final case class WorkerOffline(worker: String, at: Instant) extends JobEvent
+
+  /** A worker could not take a job; the kind names the error, not its text. */
+  final case class WorkerFault(worker: String, at: Instant, kind: String) extends JobEvent
 }
 
 /** Where events go. Doing nothing with them is the default. */
@@ -104,6 +107,7 @@ object EventCodec {
       case e: JobEvent.WorkerOnline => s"online:$when:::${field(e.worker)}:"
       case e: JobEvent.WorkerHeartbeat => s"heartbeat:$when:::${field(e.worker)}:"
       case e: JobEvent.WorkerOffline => s"offline:$when:::${field(e.worker)}:"
+      case e: JobEvent.WorkerFault => s"fault:$when:::${field(e.worker)}:${field(e.kind)}"
     }
   }
 
@@ -128,6 +132,7 @@ object EventCodec {
             case "online" => who.map(JobEvent.WorkerOnline(_, at))
             case "heartbeat" => who.map(JobEvent.WorkerHeartbeat(_, at))
             case "offline" => who.map(JobEvent.WorkerOffline(_, at))
+            case "fault" => (who, read(extra)).mapN(JobEvent.WorkerFault(_, at, _))
             case _ => None
           }
         }

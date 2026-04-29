@@ -123,4 +123,64 @@ final class ServeSuite extends CatsEffectSuite {
       })
       .assertEquals(ControlBus.answerWithin)
   }
+
+  private def faulting(sink: cats.effect.Ref[IO, List[JobEvent]] => Events[IO]): IO[(Int, List[(String, String)])] =
+    TestControl
+      .executeEmbed((IO.ref(List.empty[JobEvent]), IO.ref(0), IO.deferred[Int]).tupled.flatMap { case (seen, calls, done) =>
+        val noted = Task.of(TaskName("noted"), Codecs.number, Codecs.number)(n => done.complete(n).as(n))
+        val registry = Registry.empty[IO].register(noted)
+        (broker, MemCache.of[IO, JobId, JobRecord]).tupled.flatMap { case (mq, store) =>
+          (mq.producer(destination), mq.consumer(destination, settings)).tupled.use { case (producer, real) =>
+            val flaky = new kots.messaging.Consumer[IO, Array[Byte]] {
+              def receive: IO[Option[kots.messaging.Delivery[IO, Array[Byte]]]] =
+                calls.getAndUpdate(_ + 1).flatMap(n =>
+                  if (n == 0) IO.raiseError(new IllegalStateException("lost")) else real.receive
+                )
+              def receiveBatch(max: Int): IO[List[kots.messaging.Delivery[IO, Array[Byte]]]] = real.receiveBatch(max)
+              def ackAll(deliveries: List[kots.messaging.Delivery[IO, Array[Byte]]]): IO[Unit] = real.ackAll(deliveries)
+              def rejectAll(deliveries: List[kots.messaging.Delivery[IO, Array[Byte]]]): IO[Unit] =
+                real.rejectAll(deliveries)
+              def releaseAll(deliveries: List[kots.messaging.Delivery[IO, Array[Byte]]]): IO[Unit] =
+                real.releaseAll(deliveries)
+              def extendAll(deliveries: List[kots.messaging.Delivery[IO, Array[Byte]]], by: FiniteDuration): IO[Unit] =
+                real.extendAll(deliveries, by)
+            }
+            for {
+              revoked <- (MemCache.of[IO, JobId, Revocation], MemCache.of[IO, Stamp, Revocation]).mapN(Revocations(_, _))
+              adjustable <- Adjustable.create[IO](1)
+              worker <- Worker.managed(
+                flaky,
+                producer,
+                registry,
+                store,
+                revoked,
+                adjustable,
+                None,
+                sink(seen),
+                "flaky",
+                WorkerSettings.default.withConcurrency(1),
+              )
+              ids <- JobIds.counting[IO]("flaky")
+              _ <- Client(producer, destination, ids, store).submit(noted, 5)
+              out <- worker.serve.surround(done.get)
+              faults <- seen.get.map(_.collect { case e: JobEvent.WorkerFault => (e.worker, e.kind) })
+            } yield (out, faults)
+          }
+        }
+      })
+
+  test("a receive that fails is reported, and the serving worker goes on to its next job") {
+    faulting(Events.held(_)).assertEquals((5, List(("flaky", "IllegalStateException"))))
+  }
+
+  test("a fault the event sink cannot take still leaves the serving worker going on") {
+    faulting(seen =>
+      new Events[IO] {
+        def emit(event: JobEvent): IO[Unit] = event match {
+          case _: JobEvent.WorkerFault => IO.raiseError(new IllegalStateException("sink down"))
+          case other => seen.update(_ :+ other)
+        }
+      }
+    ).map(_._1).assertEquals(5)
+  }
 }

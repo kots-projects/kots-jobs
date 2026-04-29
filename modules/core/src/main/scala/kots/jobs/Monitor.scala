@@ -86,6 +86,7 @@ object Monitor {
       case e: JobEvent.WorkerOnline => held.copy(workers = held.workers.updated(e.worker, e.at))
       case e: JobEvent.WorkerHeartbeat => held.copy(workers = held.workers.updated(e.worker, e.at))
       case e: JobEvent.WorkerOffline => held.copy(workers = held.workers - e.worker)
+      case _: JobEvent.WorkerFault => held
     }
   }
 }

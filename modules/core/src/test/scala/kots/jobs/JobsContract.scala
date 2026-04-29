@@ -1994,6 +1994,7 @@ abstract class JobsContract extends CatsEffectSuite {
       JobEvent.WorkerOnline("w:1", at),
       JobEvent.WorkerHeartbeat("w:1", at),
       JobEvent.WorkerOffline("w:1", at),
+      JobEvent.WorkerFault("w:1", at, "IllegalStateException"),
     )
     events.foreach(event =>
       assertEquals(EventCodec.event.decode(EventCodec.event.encode(event)), Right(event))

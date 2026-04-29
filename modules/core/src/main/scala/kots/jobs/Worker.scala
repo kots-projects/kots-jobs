@@ -80,13 +80,17 @@ final class Worker[F[_]] private (
             adjustable.fold(F.pure(false))(_.stopping).flatMap {
               case true => F.unit
               case false =>
-                held(step).flatMap {
-                  case Some(_) => loop
-                  case None =>
-                    F.race(released.get, F.sleep(settings.pollEvery)).flatMap(_.fold(_ => F.unit, _ => loop))
+                held(step).attempt.flatMap {
+                  case Right(Some(_)) => loop
+                  case Right(None) => rest
+                  case Left(error) =>
+                    say(JobEvent.WorkerFault(name, _, error.getClass.getSimpleName)).attempt *> rest
                 }
             }
         }
+
+      def rest: F[Unit] =
+        F.race(released.get, F.sleep(settings.pollEvery)).flatMap(_.fold(_ => F.unit, _ => loop))
 
       def held[A](work: F[A]): F[A] = adjustable.fold(work)(_.within(work))
 

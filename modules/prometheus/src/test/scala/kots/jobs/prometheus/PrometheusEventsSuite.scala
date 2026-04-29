@@ -54,6 +54,7 @@ class PrometheusEventsSuite extends CatsEffectSuite {
         JobEvent.WorkerOnline(worker, at),
         JobEvent.WorkerHeartbeat(worker, at),
         JobEvent.WorkerOffline(worker, at),
+        JobEvent.WorkerFault(worker, at, "IllegalStateException"),
       )
     ).map { registry =>
       val present = names(registry)
