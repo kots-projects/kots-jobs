@@ -15,14 +15,17 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/kots-cache
           path: kots-cache
+          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/kots-messaging
           path: kots-messaging
+          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/kots-oauth2
           path: kots-oauth2
+          token: ${{ secrets.SIBLINGS_TOKEN }}
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
