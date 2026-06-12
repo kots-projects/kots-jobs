@@ -55,7 +55,6 @@ lazy val compat = project
   .settings(commonSettings)
   .settings(name := "kots-jobs-compat", publish / skip := true)
   .settings(coverageMinimumStmtTotal := 0, coverageFailOnMinimum := false)
-  .settings(resolvers += Resolver.mavenLocal)
   .settings(libraryDependencies ++= Seq(
     "io.github.andreoss" % "celery4j" % "1.3.1",
     messagingAmqp, jacksonDatabind % Test,

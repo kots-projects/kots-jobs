@@ -5,15 +5,16 @@ import java.io.File
 /** Where the independent implementation is, and whether it is there. */
 object Peer {
 
-  /** The forked test runs from its own module, so the sibling is found by
-    * walking up rather than by guessing a depth. */
+  /** The dependency resolves from Maven, so the jar is wherever the
+    * classloader loaded the peer's protocol from. */
   val jar: Option[File] =
-    Iterator
-      .iterate(new File(".").getCanonicalFile)(_.getParentFile)
-      .takeWhile(_ != null)
-      .take(6)
-      .map(new File(_, "celery4j/target/celery4j-1.0.0.jar"))
-      .find(_.exists)
+    try {
+      val source = Class
+        .forName("io.celery4j.protocol.ProtocolV2")
+        .getProtectionDomain
+        .getCodeSource
+      Option(source).map(s => new File(s.getLocation.toURI))
+    } catch { case _: ClassNotFoundException => None }
 
   def present: Boolean =
     try {
