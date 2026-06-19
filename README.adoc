@@ -88,6 +88,8 @@ No event, metric or error carries anything a job was given.
 | `http` | a bearer-guarded read and write surface
 | `prometheus` | the event feed bound to the metrics client
 | `protocol` | a foreign wire format, read and written
+| `json` | arguments and results as JSON, the default form of that wire
+| `compat` | suites run against a peer of that wire; not published
 | `bench` | what the in-process path costs
 |===
 
