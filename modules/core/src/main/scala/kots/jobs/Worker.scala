@@ -111,9 +111,25 @@ final class Worker[F[_]] private (
 
   private def settle(delivery: Delivery[F, Array[Byte]]): F[Envelope[Array[Byte]]] = {
     val late = JobEnvelope.read(delivery.envelope).fold(_ => true, _.options.acksLate)
-    if (late) holding(delivery)(held => Semantics.settleWith(held, handling)(handle))
+    if (late) watched(delivery)(seen => holding(seen)(held => Semantics.settleWith(held, handling)(handle)))
     else delivery.ack *> handle(delivery.envelope).attempt.as(delivery.envelope)
   }
+
+  /** Fails a step whose delivery the broker lost, rather than report it run. */
+  private def watched(delivery: Delivery[F, Array[Byte]])(
+    work: Delivery[F, Array[Byte]] => F[Envelope[Array[Byte]]]
+  ): F[Envelope[Array[Byte]]] =
+    delivery.lost.fold(work(delivery)) { signal =>
+      Ref.of[F, Boolean](false).flatMap { gone =>
+        val seen = new Delivery.Delegating[F, Array[Byte], Array[Byte]](delivery) {
+          val envelope: Envelope[Array[Byte]] = delivery.envelope
+          override def lost: Option[F[Unit]] = Some(signal *> gone.set(true))
+        }
+        work(seen).flatTap(_ =>
+          gone.get.flatMap(F.raiseError[Unit](DeliveryLost(delivery.envelope.id.value)).whenA(_))
+        )
+      }
+    }
 
   /** Renews the hold while the job runs. A hold that can no longer be renewed
     * cancels the job rather than letting it report work nobody will take
