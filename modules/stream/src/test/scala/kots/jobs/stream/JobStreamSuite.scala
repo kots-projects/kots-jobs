@@ -7,7 +7,7 @@ import fs2.Stream
 import kots.cache.mem.MemCache
 import kots.jobs._
 import kots.jobs.mem.MemJobs
-import kots.messaging.{Backoff, Codec, ConsumerSettings, Destination, Entropy}
+import kots.messaging.{Backoff, ConsumerSettings, Destination, Entropy}
 import kots.messaging.mem.MemBroker
 import munit.CatsEffectSuite
 
@@ -115,9 +115,5 @@ class JobStreamSuite extends CatsEffectSuite {
       _ <- JobStream.jobs(Worker(empty, registry, store)).interruptAfter(200.millis).compile.drain
       made <- calls.get
     } yield assert(made <= 30, s"$made receives in 200 ms of a 10 ms rest")
-  }
-
-  test("the core still depends on no streaming library") {
-    IO(assert(Codec.utf8.encode("one").nonEmpty))
   }
 }

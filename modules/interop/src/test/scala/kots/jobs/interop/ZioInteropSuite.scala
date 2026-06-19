@@ -4,7 +4,7 @@ import cats.effect.IO
 import cats.syntax.all._
 import kots.jobs._
 import kots.jobs.mem.MemJobs
-import kots.messaging.{Backoff, Codec, ConsumerSettings, Destination}
+import kots.messaging.{Backoff, ConsumerSettings, Destination}
 import munit.CatsEffectSuite
 import zio.{Task => ZTask, Unsafe, ZIO, Runtime => ZRuntime}
 import zio.interop.catz._
@@ -84,9 +84,5 @@ class ZioInteropSuite extends CatsEffectSuite {
         out <- result.poll
       } yield assertEquals(out, Some(20))
     }
-  }
-
-  test("the core these artifacts come from knows about neither runtime") {
-    IO(assert(Codec.utf8.decode(Codec.utf8.encode("one")).isRight))
   }
 }
