@@ -1,5 +1,7 @@
 = kots-jobs
 
+image:https://github.com/kots-projects/kots-jobs/actions/workflows/ci.yml/badge.svg?branch=master[build,link=https://github.com/kots-projects/kots-jobs/actions/workflows/ci.yml]
+
 Distributed task queue on Cats and Cats Effect, cross-built for Scala 2.13
 and 3. Tasks are typed, the composition travels with the job, and the
 transport, the result store and the signing all come from sibling libraries
