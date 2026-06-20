@@ -20,6 +20,7 @@ final class JobsApi[F[_]] private (
   revocations: Revocations[F],
   guard: Guard[F],
   workers: List[String],
+  bus: ControlBus[F],
 )(implicit F: Async[F])
   extends Http4sDsl[F] {
 
@@ -107,14 +108,22 @@ final class JobsApi[F[_]] private (
 
     case request @ POST -> Root / "workers" / worker / "rate-limit" / task =>
       guarded(request, Scope.admin) {
-        val rate = request.uri.query.params.get("perSecond").flatMap(_.toDoubleOption)
-        json(
-          Json.obj(
-            "worker" -> Json.fromString(worker),
-            "task" -> Json.fromString(task),
-            "perSecond" -> rate.fold(Json.Null)(Json.fromDoubleOrNull),
-          )
-        )
+        request.uri.query.params.get("perSecond").traverse(raw => raw.toDoubleOption.filter(r => r > 0 && !r.isInfinite)) match {
+          case None => F.pure(Response[F](Status.BadRequest))
+          case Some(_) if registry.lookup(TaskName(task)).isEmpty => F.pure(Response[F](Status.NotFound))
+          case Some(rate) =>
+            bus.tell(worker, Command.RateLimit(TaskName(task), rate)).flatMap {
+              case false => F.pure(Response[F](Status.NotFound))
+              case true =>
+                json(
+                  Json.obj(
+                    "worker" -> Json.fromString(worker),
+                    "task" -> Json.fromString(task),
+                    "perSecond" -> rate.fold(Json.Null)(Json.fromDoubleOrNull),
+                  )
+                )
+            }
+        }
       }
   }
 }
@@ -129,6 +138,7 @@ object JobsApi {
     revocations: Revocations[F],
     guard: Guard[F],
     workers: List[String],
+    bus: ControlBus[F],
   ): JobsApi[F] =
-    new JobsApi(client, registry, results, roster, revocations, guard, workers)
+    new JobsApi(client, registry, results, roster, revocations, guard, workers, bus)
 }

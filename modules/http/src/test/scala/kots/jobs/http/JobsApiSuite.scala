@@ -17,6 +17,7 @@ import java.security.interfaces.RSAPublicKey
 import java.security.{KeyPair, KeyPairGenerator}
 import java.time.Instant
 import java.util.Base64
+import scala.concurrent.duration._
 
 /** What the surface answers, and what it refuses. */
 class JobsApiSuite extends CatsEffectSuite {
@@ -71,7 +72,7 @@ class JobsApiSuite extends CatsEffectSuite {
   private def bearer(scopes: List[String]): Header.ToRaw =
     Authorization(Credentials.Token(AuthScheme.Bearer, token(scopes)))
 
-  private final case class Rig(api: JobsApi[IO], audit: Audit[IO], client: Client[IO])
+  private final case class Rig(api: JobsApi[IO], audit: Audit[IO], client: Client[IO], desk: ControlDesk[IO], adjustable: Adjustable[IO])
 
   private def rig: IO[Rig] =
     MemJobs.create[IO].flatMap { case (broker, store) =>
@@ -84,8 +85,14 @@ class JobsApiSuite extends CatsEffectSuite {
           byStamp <- MemCache.of[IO, Stamp, Revocation]
           roster = Roster(presences)
           now <- IO.realTimeInstant
-          _ <- roster.announce(Presence("alpha", Dest.of("alpha-control"), now))
+          control = Dest.of("alpha-control")
+          _ <- roster.announce(Presence("alpha", control, now))
           client = Client(producer, destination, ids, store)
+          replies <- MemCache.of[IO, String, Reply]
+          controlIds <- JobIds.counting[IO]("api-control")
+          adjustable <- Adjustable.create[IO](1)
+          state <- WorkerState.create[IO]
+          desk = ControlDesk("alpha", broker, replies, adjustable, state, registry, store, None, control)
           api = JobsApi(
             client,
             registry,
@@ -94,8 +101,9 @@ class JobsApiSuite extends CatsEffectSuite {
             Revocations(byId, byStamp),
             Guard(keys, audit),
             List("alpha"),
+            ControlBus(broker, roster, replies, controlIds),
           )
-        } yield Rig(api, audit, client)
+        } yield Rig(api, audit, client, desk, adjustable)
       }
     }
 
@@ -262,6 +270,73 @@ class JobsApiSuite extends CatsEffectSuite {
         assertEquals(allowed._1, Status.Ok)
         assertEquals(recorded.flatMap(_.missing), List(Scope.admin))
       }
+    }
+  }
+
+  test("an operator rate limit reaches the worker and changes its pacing for the task") {
+    rig.flatMap { r =>
+      for {
+        out <- run(
+          r.api,
+          Request[IO](Method.POST, uri"/workers/alpha/rate-limit/echo?perSecond=4")
+            .putHeaders(bearer(List("jobs:admin"))),
+        )
+        taken <- r.desk.step.iterateUntil(_.isDefined).timeout(10.seconds)
+        limits <- r.adjustable.currentLimits
+      } yield {
+        assertEquals(out._1, Status.Ok)
+        assertEquals(taken, Some(Command.RateLimit(TaskName("echo"), Some(4.0d)): Command))
+        assertEquals(limits.rate.get(TaskName("echo")), Some(4.0d))
+      }
+    }
+  }
+
+  test("a rate limit for a worker that is not present is not found and sends nothing") {
+    rig.flatMap { r =>
+      run(
+        r.api,
+        Request[IO](Method.POST, uri"/workers/omega/rate-limit/echo?perSecond=4")
+          .putHeaders(bearer(List("jobs:admin"))),
+      ).map(out => assertEquals(out._1, Status.NotFound))
+    }
+  }
+
+  test("a rate that is not a positive number is refused") {
+    rig.flatMap { r =>
+      List("four", "0", "-1", "NaN", "Infinity").traverse { raw =>
+        run(
+          r.api,
+          Request[IO](Method.POST, Uri.unsafeFromString(s"/workers/alpha/rate-limit/echo?perSecond=$raw"))
+            .putHeaders(bearer(List("jobs:admin"))),
+        ).map(_._1)
+      }.map(statuses => assertEquals(statuses, List.fill(5)(Status.BadRequest)))
+    }
+  }
+
+  test("a rate limit without a rate clears the worker's limit for the task") {
+    rig.flatMap { r =>
+      val admin = bearer(List("jobs:admin"))
+      for {
+        _ <- run(r.api, Request[IO](Method.POST, uri"/workers/alpha/rate-limit/echo?perSecond=4").putHeaders(admin))
+        _ <- r.desk.step.iterateUntil(_.isDefined).timeout(10.seconds)
+        out <- run(r.api, Request[IO](Method.POST, uri"/workers/alpha/rate-limit/echo").putHeaders(admin))
+        taken <- r.desk.step.iterateUntil(_.isDefined).timeout(10.seconds)
+        limits <- r.adjustable.currentLimits
+      } yield {
+        assertEquals(out._1, Status.Ok)
+        assertEquals(taken, Some(Command.RateLimit(TaskName("echo"), None): Command))
+        assertEquals(limits.rate.get(TaskName("echo")), None)
+      }
+    }
+  }
+
+  test("a rate limit for a task the registry does not hold is not found") {
+    rig.flatMap { r =>
+      run(
+        r.api,
+        Request[IO](Method.POST, uri"/workers/alpha/rate-limit/unknown?perSecond=4")
+          .putHeaders(bearer(List("jobs:admin"))),
+      ).map(out => assertEquals(out._1, Status.NotFound))
     }
   }
 }
