@@ -16,6 +16,9 @@ final class Client[F[_]] private (
   signer: Signer[F],
 )(implicit F: MonadThrow[F], C: Clock[F]) {
 
+  /** Every destination this client publishes to. */
+  def destinations: Set[Destination] = routes.destinations
+
   /** The same client, sealing everything it publishes. */
   def sealing(seal: Signer[F]): Client[F] =
     new Client(producers, routes, ids, store, events, seal)

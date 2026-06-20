@@ -339,4 +339,54 @@ class JobsApiSuite extends CatsEffectSuite {
       ).map(out => assertEquals(out._1, Status.NotFound))
     }
   }
+
+  test("the queue read lists the destinations of the route table under the read scope") {
+    rig.flatMap { r =>
+      for {
+        listed <- run(r.api, Request[IO](Method.GET, uri"/queues").putHeaders(bearer(List("jobs:read"))))
+        refused <- run(r.api, Request[IO](Method.GET, uri"/queues"))
+      } yield {
+        assertEquals(listed, (Status.Ok, s"""["${destination.name}"]"""))
+        assertEquals(refused._1, Status.Unauthorized)
+      }
+    }
+  }
+
+  test("an operator time limit reaches the worker, and a malformed one is refused") {
+    rig.flatMap { r =>
+      val admin = bearer(List("jobs:admin"))
+      for {
+        out <- run(r.api, Request[IO](Method.POST, uri"/workers/alpha/time-limit/echo?soft=1.5&hard=3").putHeaders(admin))
+        taken <- r.desk.step.iterateUntil(_.isDefined).timeout(10.seconds)
+        limits <- r.adjustable.currentLimits
+        refused <- List("soft=0", "hard=-1", "soft=x", "hard=Infinity", "soft=0.0001").traverse(q =>
+          run(r.api, Request[IO](Method.POST, Uri.unsafeFromString(s"/workers/alpha/time-limit/echo?$q")).putHeaders(admin))
+            .map(_._1)
+        )
+        absent <- run(r.api, Request[IO](Method.POST, uri"/workers/omega/time-limit/echo?soft=1").putHeaders(admin))
+      } yield {
+        assertEquals(out._1, Status.Ok)
+        assertEquals(taken, Some(Command.TimeLimit(TaskName("echo"), Some(1500.millis), Some(3.seconds)): Command))
+        assertEquals((limits.soft.get(TaskName("echo")), limits.hard.get(TaskName("echo"))), (Some(1500.millis), Some(3.seconds)))
+        assertEquals(refused, List.fill(5)(Status.BadRequest))
+        assertEquals(absent._1, Status.NotFound)
+      }
+    }
+  }
+
+  test("a time limit without soft or hard clears the worker's limits for the task") {
+    rig.flatMap { r =>
+      val admin = bearer(List("jobs:admin"))
+      for {
+        _ <- run(r.api, Request[IO](Method.POST, uri"/workers/alpha/time-limit/echo?soft=1&hard=2").putHeaders(admin))
+        _ <- r.desk.step.iterateUntil(_.isDefined).timeout(10.seconds)
+        out <- run(r.api, Request[IO](Method.POST, uri"/workers/alpha/time-limit/echo").putHeaders(admin))
+        _ <- r.desk.step.iterateUntil(_.isDefined).timeout(10.seconds)
+        limits <- r.adjustable.currentLimits
+      } yield {
+        assertEquals(out._1, Status.Ok)
+        assertEquals((limits.soft.get(TaskName("echo")), limits.hard.get(TaskName("echo"))), (None, None))
+      }
+    }
+  }
 }

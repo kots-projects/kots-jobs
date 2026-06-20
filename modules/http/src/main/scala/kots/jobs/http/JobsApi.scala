@@ -10,6 +10,7 @@ import org.http4s.headers.Authorization
 import org.http4s.headers.`Content-Type`
 
 import java.nio.charset.StandardCharsets.UTF_8
+import scala.concurrent.duration._
 
 /** The read and write surface an operator drives, behind a bearer token. */
 final class JobsApi[F[_]] private (
@@ -50,6 +51,9 @@ final class JobsApi[F[_]] private (
         case Left(refusal) => refuse(refusal)
         case Right(_) => work
       }
+
+  private def seconds(raw: String): Option[FiniteDuration] =
+    raw.toDoubleOption.filter(s => s > 0 && s < Int.MaxValue).map(s => (s * 1000).round.millis).filter(_ > Duration.Zero)
 
   val routes: HttpRoutes[F] = HttpRoutes.of[F] {
     case request @ GET -> Root / "tasks" =>
@@ -104,6 +108,33 @@ final class JobsApi[F[_]] private (
       guarded(request, Scope.write) {
         val terminate = request.uri.query.params.get("terminate").contains("true")
         revocations.revoke(JobId(id), terminate) *> json(Json.obj("revoked" -> Json.fromString(id)))
+      }
+
+    case request @ GET -> Root / "queues" =>
+      guarded(request, Scope.read) {
+        json(Json.arr(client.destinations.toList.map(_.name).distinct.sorted.map(Json.fromString): _*))
+      }
+
+    case request @ POST -> Root / "workers" / worker / "time-limit" / task =>
+      guarded(request, Scope.admin) {
+        val params = request.uri.query.params
+        (params.get("soft").traverse(seconds), params.get("hard").traverse(seconds)).tupled match {
+          case None => F.pure(Response[F](Status.BadRequest))
+          case Some(_) if registry.lookup(TaskName(task)).isEmpty => F.pure(Response[F](Status.NotFound))
+          case Some((soft, hard)) =>
+            bus.tell(worker, Command.TimeLimit(TaskName(task), soft, hard)).flatMap {
+              case false => F.pure(Response[F](Status.NotFound))
+              case true =>
+                json(
+                  Json.obj(
+                    "worker" -> Json.fromString(worker),
+                    "task" -> Json.fromString(task),
+                    "soft" -> soft.fold(Json.Null)(d => Json.fromDoubleOrNull(d.toMillis / 1000.0)),
+                    "hard" -> hard.fold(Json.Null)(d => Json.fromDoubleOrNull(d.toMillis / 1000.0)),
+                  )
+                )
+            }
+        }
       }
 
     case request @ POST -> Root / "workers" / worker / "rate-limit" / task =>
