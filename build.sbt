@@ -15,7 +15,7 @@ lazy val commonSettings = Seq(
 lazy val root = (project in file("."))
   .settings(commonSettings)
   .settings(name := "kots-jobs", publish / skip := true)
-  .aggregate(core, mem, bound)
+  .aggregate(core, mem, bound, prometheus)
 
 lazy val core = project
   .in(file("modules/core"))
@@ -29,6 +29,14 @@ lazy val mem = project
   .settings(name := "kots-jobs-mem")
   .settings(libraryDependencies ++= Seq(messagingMem, cacheMem))
   .dependsOn(core % "compile->compile;test->test")
+
+lazy val prometheus = project
+  .in(file("modules/prometheus"))
+  .settings(commonSettings)
+  .settings(name := "kots-jobs-prometheus")
+  .settings(libraryDependencies ++= Seq(prometheusCore, prometheusHttpServer))
+  .settings(Test / fork := true, Test / parallelExecution := false)
+  .dependsOn(core % "compile->compile;test->test", mem % "test->compile")
 
 lazy val bound = project
   .in(file("modules/bound"))
