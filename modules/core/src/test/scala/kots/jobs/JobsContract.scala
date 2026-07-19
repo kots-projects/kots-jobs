@@ -1187,7 +1187,7 @@ abstract class JobsContract extends CatsEffectSuite {
           Set.empty,
           echo.contentType,
           Nil,
-          Some(Step(rig.id("callback"), watcher.name, None, watcher.contentType)),
+          List(Step(rig.id("callback"), watcher.name, None, watcher.contentType)),
         )
         for {
           _ <- rig.producer.send(job.message)
@@ -1221,8 +1221,8 @@ abstract class JobsContract extends CatsEffectSuite {
             Set.empty,
             secretive.contentType,
             Nil,
-            Some(Step(rig.id("good"), onGood.name, None, onGood.contentType)),
-            Some(Step(rig.id("bad"), onError.name, None, onError.contentType)),
+            List(Step(rig.id("good"), onGood.name, None, onGood.contentType)),
+            List(Step(rig.id("bad"), onError.name, None, onError.contentType)),
           )
           for {
             _ <- rig.producer.send(job.message)
@@ -1713,7 +1713,21 @@ abstract class JobsContract extends CatsEffectSuite {
           assertEquals(reserved, Reply.Jobs(Nil): Reply)
           assertEquals(scheduled, Reply.Jobs(Nil): Reply)
           assertEquals(registered, Reply.Names(List("double", "echo", "secretive")): Reply)
-          assertEquals(stats, Reply.Counts(WorkerCounts(1L, 1L, 0L, 0L)): Reply)
+          assertEquals(
+            stats,
+            Reply.Report(
+              WorkerStats(
+                WorkerCounts(1L, 1L, 0L, 0L, Map(echo.name -> 1L)),
+                active = 0,
+                reserved = 0,
+                poolSize = 2,
+                runningFor = stats match {
+                  case Reply.Report(held) => held.runningFor
+                  case _ => 0.millis
+                },
+              )
+            ): Reply,
+          )
           assertEquals(where, Reply.Where(Some(JobState.Success)): Reply)
           assertEquals(absent, Reply.Where(None): Reply)
         }
@@ -2114,6 +2128,393 @@ abstract class JobsContract extends CatsEffectSuite {
 
   test("a feed that does nothing does nothing") {
     Events.noop[IO].emit(JobEvent.WorkerOnline("w", java.time.Instant.EPOCH)).map(out => assertEquals(out, ()))
+  }
+
+  test("an ignored job that fails still records the failure when told to") {
+    withRig { rig =>
+      val options = JobOptions.default.ignoringResult.storingErrors.acknowledgingEarly.withMaxAttempts(1)
+      for {
+        result <- rig.client.submit(secretive, "one", options)
+        _ <- rig.workWith(rig.retryingWorker(registry))
+        held <- rig.recordOf(result.id)
+        quiet <- rig.client.submit(echo, "two", JobOptions.default.ignoringResult.storingErrors)
+        _ <- rig.work()
+        nothing <- rig.recordOf(quiet.id)
+      } yield {
+        assertEquals(held.map(_.state), Some(JobState.Failure))
+        assertEquals(nothing, None, "a successful ignored job recorded something")
+      }
+    }
+  }
+
+  test("a job told to keep its failure is not offered again") {
+    withRig { rig =>
+      val options = JobOptions.default.acknowledgingFailure.withMaxAttempts(1)
+      for {
+        result <- rig.client.submit(secretive, "one", options)
+        _ <- rig.workWith(rig.retryingWorker(registry))
+        state <- result.state
+        again <- rig.step
+      } yield {
+        assertEquals(state, JobState.Failure)
+        assertEquals(again, None, "a job told to keep its failure came back")
+      }
+    }
+  }
+
+  test("a job told to keep a timeout is not offered again") {
+    withRig { rig =>
+      val endless: Task[IO, String, String] =
+        Task.of(TaskName("endless"), Codecs.text, Codecs.text)(_ => IO.never[String])
+      val options =
+        JobOptions.default.acknowledgingTimeout.withMaxAttempts(1).withHardTimeLimit(40.millis)
+      for {
+        result <- rig.client.submit(endless, "one", options)
+        _ <- rig.workWith(rig.retryingWorker(registry.register(endless)))
+        held <- rig.recordOf(result.id)
+        again <- rig.step
+      } yield {
+        assertEquals(held.flatMap(_.error).map(_.kind), Some(classOf[TimeLimitExceeded].getName))
+        assertEquals(again, None, "a job told to keep its timeout came back")
+      }
+    }
+  }
+
+  test("a job may not start before the moment it names") {
+    withRig { rig =>
+      for {
+        now <- IO.realTime
+        result <- rig.client.submit(echo, "one", JobOptions.default.notBefore(now + 1.hour))
+        _ <- rig.workWith(rig.retryingWorker(registry))
+        state <- result.state
+      } yield assertEquals(state, JobState.Pending, "a job ran before the moment it named")
+    }
+  }
+
+  test("a job whose moment has passed runs at once") {
+    withRig { rig =>
+      for {
+        now <- IO.realTime
+        result <- rig.client.submit(echo, "one", JobOptions.default.notBefore(now - 1.minute))
+        _ <- rig.work()
+        out <- result.poll
+      } yield assertEquals(out, Some("one"))
+    }
+  }
+
+  test("a caller may name a job's identity and carry its own headers") {
+    withRig { rig =>
+      val job = JobEnvelope(rig.id("chosen"), echo.name, Codecs.text.encode("one"))
+        .carrying("tenant", "acme")
+        .carrying("trace", "t-1")
+      for {
+        _ <- rig.producer.send(job.message)
+        taken <- rig.consumer.receive
+        read = taken.map(_.envelope).map(JobEnvelope.read)
+        _ <- taken.traverse_(_.ack)
+      } yield {
+        assertEquals(read.map(_.map(_.id)), Some(Right(rig.id("chosen"))))
+        assertEquals(
+          read.map(_.map(_.headers)),
+          Some(Right(Map("tenant" -> "acme", "trace" -> "t-1"))),
+        )
+      }
+    }
+  }
+
+  test("more than one callback of each kind runs") {
+    withRig { rig =>
+      Ref.of[IO, List[String]](Nil).flatMap { seen =>
+        def watcher(label: String): Task[IO, String, String] =
+          Task.of(TaskName(s"watch-$label"), Codecs.text, Codecs.text)(value =>
+            seen.update(_ :+ label).as(value)
+          )
+        val first = watcher("one")
+        val second = watcher("two")
+        val all = registry.register(first).register(second)
+        val job = JobEnvelope(
+          rig.id("many"),
+          echo.name,
+          Codecs.text.encode("x"),
+          JobOptions.default,
+          1,
+          None,
+          Set.empty,
+          echo.contentType,
+          Nil,
+          List(
+            Step(rig.id("cb1"), first.name, None, first.contentType),
+            Step(rig.id("cb2"), second.name, None, second.contentType),
+          ),
+        )
+        for {
+          _ <- rig.producer.send(job.message)
+          _ <- rig.workWith(rig.chainWorker(all), jobs = 3)
+          ran <- seen.get
+        } yield assertEquals(ran.sorted, List("one", "two"))
+      }
+    }
+  }
+
+  test("the ninth state ranks where the reference ranks one it does not know") {
+    assertEquals(JobState.byName("ignored"), Some(JobState.Ignored: JobState))
+    assert(JobState.Failure.supersedes(JobState.Ignored), "failure should outrank ignored")
+    assert(JobState.Ignored.supersedes(JobState.Revoked), "ignored should outrank revoked")
+    assertEquals(JobState.all.length, 9)
+    assertEquals(JobState.ready, Set[JobState](JobState.Success, JobState.Failure, JobState.Revoked))
+    assertEquals(JobState.propagating, Set[JobState](JobState.Failure, JobState.Revoked))
+    assert(JobState.unready.contains(JobState.Pending))
+    assert(JobState.exceptional.contains(JobState.Retry))
+    assert(JobState.ready.intersect(JobState.unready).isEmpty, "a state is ready or it is not")
+  }
+
+  test("a task that asks to be tried again is, whatever its retryable says") {
+    withRig { rig =>
+      Ref.of[IO, Int](0).flatMap { attempts =>
+        val insistent: Task[IO, String, String] =
+          Task.retrying[IO, String, String](
+            TaskName("insistent"),
+            Codecs.text,
+            Codecs.text,
+            _ => false,
+          )(value =>
+            attempts.updateAndGet(_ + 1).flatMap {
+              case 1 => IO.raiseError[String](JobRetryAsked.after(1.milli))
+              case _ => IO.pure(value)
+            }
+          )
+        val all = registry.register(insistent)
+        for {
+          result <- rig.client.submit(insistent, "one", JobOptions.default.withMaxAttempts(3))
+          _ <- rig.workWith(rig.retryingWorker(all))
+          asked <- result.state
+          _ <- IO.sleep(30.millis)
+          _ <- rig.workWith(rig.retryingWorker(all))
+          out <- result.poll
+          ran <- attempts.get
+        } yield {
+          assertEquals(asked, JobState.Retry, "a task that asked to retry was failed")
+          assertEquals(out, Some("one"))
+          assertEquals(ran, 2)
+        }
+      }
+    }
+  }
+
+  test("a task that asks to be tried again past its budget finally fails") {
+    withRig { rig =>
+      val doomed: Task[IO, String, String] =
+        Task.of(TaskName("doomed"), Codecs.text, Codecs.text)(_ =>
+          IO.raiseError[String](JobRetryAsked.because(new IllegalStateException("never")))
+        )
+      val all = registry.register(doomed)
+      for {
+        result <- rig.client.submit(doomed, "one", JobOptions.default.withMaxAttempts(1))
+        _ <- rig.workWith(rig.retryingWorker(all))
+        held <- rig.recordOf(result.id)
+      } yield assertEquals(held.map(_.state), Some(JobState.Failure))
+    }
+  }
+
+  test("a failure carries the worker's stack only where a worker was asked for it") {
+    withRig { rig =>
+      val settings = WorkerSettings.default.tracing(6)
+      for {
+        quiet <- rig.client.submit(secretive, "one", JobOptions.default.acknowledgingEarly.withMaxAttempts(1))
+        _ <- rig.workWith(rig.retryingWorker(registry))
+        without <- rig.recordOf(quiet.id)
+        loud <- rig.client.submit(secretive, "two", JobOptions.default.acknowledgingEarly.withMaxAttempts(1))
+        _ <- rig.workWith(Worker.retrying(rig.consumer, rig.producer, registry, rig.results, settings))
+        with_ <- rig.recordOf(loud.id)
+      } yield {
+        assertEquals(without.flatMap(_.error).flatMap(_.trace), None, "a stack was disclosed unasked")
+        assert(with_.flatMap(_.error).flatMap(_.trace).exists(_.nonEmpty), "no stack was recorded")
+      }
+    }
+  }
+
+  test("a group is counted, saved and restored by name") {
+    withRig { rig =>
+      MemCache.of[IO, String, List[JobId]].flatMap { groups =>
+        val group = Group.of(double, List(1, 2, 3))
+        for {
+          result <- rig.client.submit(group, 0)
+          before <- result.completedCount
+          _ <- result.save(groups, "nightly")
+          _ <- rig.work(jobs = 3)
+          after <- result.completedCount
+          restored <- GroupResult.restore(groups, "nightly", Codecs.number, rig.results)
+          joined <- restored.traverse(_.join(5.seconds, 10.millis))
+          missing <- GroupResult.restore(groups, "never", Codecs.number, rig.results)
+        } yield {
+          assertEquals(before, 0)
+          assertEquals(after, 3)
+          assertEquals(joined, Some(List(2, 4, 6)))
+          assertEquals(missing.isDefined, false)
+        }
+      }
+    }
+  }
+
+  test("a worker released with a deadline gives up on what outlives it") {
+    withRig { rig =>
+      Ref.of[IO, Boolean](false).flatMap { cleaned =>
+        val endless: Task[IO, String, String] =
+          Task.of(TaskName("endless"), Codecs.text, Codecs.text)(value =>
+            (IO.sleep(1.hour).as(value)).onCancel(cleaned.set(true))
+          )
+        val settings = WorkerSettings.default.drainingWithin(60.millis)
+        for {
+          _ <- rig.client.submit(endless, "one")
+          _ <- Worker(rig.consumer, registry.register(endless), rig.results, settings)
+            .serve
+            .use(_ => IO.sleep(80.millis))
+          tidied <- cleaned.get
+        } yield assertEquals(tidied, true, "a drain with a deadline waited for ever")
+      }
+    }
+  }
+
+  test("a step adapted to another argument completes the work here") {
+    withRig { rig =>
+      val label: Task[IO, String, String] =
+        Task.of(TaskName("label"), Codecs.text, Codecs.text)(value => IO.pure(s"[$value]"))
+      val counted: Signature[IO, Int, String] = Signature.of(label).contramap[Int](n => s"n=$n")
+      for {
+        result <- rig.client.submit(counted, 7)
+        _ <- rig.workWith(rig.workerFor(registry.register(label)))
+        out <- result.poll
+      } yield assertEquals(out, Some("[n=7]"))
+    }
+  }
+
+  test("a chain joined to a chain runs every step of both") {
+    withRig { rig =>
+      val all = registry.register(shout)
+      val first = Signature.of(echo).andThen(Signature.of(shout))
+      val second = Signature.of(echo).andThen(Signature.of(echo))
+      val joined = first.andThen(second)
+      for {
+        result <- rig.client.submit(joined, "one")
+        _ <- rig.workWith(rig.chainWorker(all), jobs = 4)
+        out <- result.poll
+      } yield {
+        assertEquals(joined.length, 4)
+        assertEquals(out, Some("ONE"))
+      }
+    }
+  }
+
+  test("a stamp on a composition reaches every step of it") {
+    withRig { rig =>
+      val stamp = Stamp("branch", s"b-${rig.destination.name}")
+      val chain = Signature.of(echo).andThen(Signature.of(shout)).stamped(stamp)
+      val group = Group.of(double, List(1, 2)).stamped(stamp)
+      assertEquals(chain.head.stamps, Set(stamp))
+      assertEquals(chain.tailStamps, List(Set(stamp)))
+      assertEquals(group.members.map(_.stamps), List(Set(stamp), Set(stamp)))
+      IO.unit
+    }
+  }
+
+  test("starmap gives each pair its own job") {
+    withRig { rig =>
+      val add: Task[IO, (Int, Int), Int] =
+        Task.of(TaskName("add"), Codecs.pair, Codecs.number)(p => IO.pure(p._1 + p._2))
+      val all = registry.register(add)
+      for {
+        result <- rig.client.submit(Group.starmap(add, List((1, 2), (3, 4))), (0, 0))
+        _ <- rig.workWith(rig.workerFor(all), jobs = 2)
+        out <- result.outcomes
+      } yield assertEquals(out.flatMap(_.flatMap(_.toOption)), List(3, 7))
+    }
+  }
+
+  test("a route a function decides is used before the table") {
+    withRig { rig =>
+      val own = Destination(s"routed-${UUID.randomUUID()}")
+      val table = Routes
+        .to(rig.destination)
+        .routedBy(name => if (name == double.name) Some(Route(own)) else None)
+        .including(Set(own))
+      for {
+        _ <- rig.admin.declare(own)
+        ids <- JobIds.counting[IO]("by-router")
+        taken <- (rig.broker.consumer(own, settings), Client.routed(rig.broker, table, ids, rig.results)).tupled
+          .use { case (routed, client) =>
+            for {
+              _ <- client.submit(double, 21)
+              _ <- client.submit(echo, "one")
+              here <- rig.workWith(Worker(routed, registry, rig.results))
+              there <- rig.work()
+            } yield (here, there)
+          }
+        _ <- rig.admin.delete(own).attempt
+      } yield {
+        assertEquals(table.destinations.contains(own), true, "the router's destination is not declared")
+        assertEquals(taken._1, 1, "the router's job did not reach its destination")
+        assertEquals(taken._2, 1, "the default did not catch the rest")
+      }
+    }
+  }
+
+  test("a failure a task expects is recorded as expected") {
+    withRig { rig =>
+      val foreseen: Task[IO, String, String] =
+        Task.expecting[IO, String, String](
+          TaskName("foreseen"),
+          Codecs.text,
+          Codecs.text,
+          _ => false,
+          _.isInstanceOf[IllegalStateException],
+        )(_ => IO.raiseError[String](new IllegalStateException("this happens")))
+      val surprising: Task[IO, String, String] =
+        Task.of(TaskName("surprising"), Codecs.text, Codecs.text)(_ =>
+          IO.raiseError[String](new IllegalStateException("this does not"))
+        )
+      val all = registry.register(foreseen).register(surprising)
+      val options = JobOptions.default.acknowledgingEarly.withMaxAttempts(1)
+      for {
+        known <- rig.client.submit(foreseen, "one", options)
+        _ <- rig.workWith(rig.retryingWorker(all))
+        unknown <- rig.client.submit(surprising, "two", options)
+        _ <- rig.workWith(rig.retryingWorker(all))
+        first <- rig.recordOf(known.id)
+        second <- rig.recordOf(unknown.id)
+      } yield {
+        assertEquals(first.flatMap(_.error).map(_.expected), Some(true))
+        assertEquals(second.flatMap(_.error).map(_.expected), Some(false))
+        assertEquals(first.map(_.state), Some(JobState.Failure), "an expected failure is still a failure")
+      }
+    }
+  }
+
+  test("a chord whose body is a chain runs every step of the body") {
+    withRig { rig =>
+      (Ref.of[IO, Int](0), barrier).tupled.flatMap { case (fired, counter) =>
+        val total: Task[IO, List[Int], Int] =
+          Task.of(TaskName("total"), Wire.listOf(Codecs.number), Codecs.number)(values =>
+            fired.update(_ + 1).as(values.sum)
+          )
+        val tenfold: Task[IO, Int, Int] =
+          Task.of(TaskName("tenfold"), Codecs.number, Codecs.number)(n => IO.pure(n * 10))
+        val all = registry.register(total).register(tenfold)
+        val chord = Group
+          .of(double, List(1, 2, 3))
+          .andThen(Signature.of(total))
+          .andThen(Signature.of(tenfold))
+        for {
+          result <- rig.client.submit(chord, 0)
+          _ <- rig.workWith(rig.joiningWorker(all, counter), jobs = 5)
+          out <- result.poll
+          once <- fired.get
+        } yield {
+          assertEquals(chord.bodyLength, 2)
+          assertEquals(out, Some(120), "the chord's body did not run to its end")
+          assertEquals(once, 1, "the callback ran more than once")
+        }
+      }
+    }
   }
 
   test("a drained destination hands out nothing and reports no depth") {

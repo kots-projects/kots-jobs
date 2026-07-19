@@ -14,4 +14,19 @@ object Codecs {
       def decode(bytes: Array[Byte]): Either[CodecError, Int] =
         text.decode(bytes).flatMap(_.toIntOption.toRight(CodecError("not a base-10 int")))
     }
+
+  val pair: Codec[(Int, Int)] =
+    new Codec[(Int, Int)] {
+      def encode(value: (Int, Int)): Array[Byte] = text.encode(s"${value._1},${value._2}")
+
+      def decode(bytes: Array[Byte]): Either[CodecError, (Int, Int)] =
+        text.decode(bytes).flatMap(_.split(",", -1).toList match {
+          case left :: right :: Nil =>
+            (left.toIntOption, right.toIntOption) match {
+              case (Some(a), Some(b)) => Right((a, b))
+              case _ => Left(CodecError("not a pair of ints"))
+            }
+          case _ => Left(CodecError("not a pair"))
+        })
+    }
 }

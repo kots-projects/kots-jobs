@@ -35,6 +35,17 @@ class JobCodecsSuite extends FunSuite {
     roundTrip(JobRecord.failed(JobId("j-4"), TaskName("echo"), 3, JobError("K", "why")))
   }
 
+  test("a failure that carries a stack round-trips with it") {
+    val traced = JobError("K", "why", Some("at one\nat two"))
+    roundTrip(JobRecord.failed(JobId("j-6"), TaskName("echo"), 1, traced))
+  }
+
+  test("a failure with no stack reads back with none, not with an empty one") {
+    val record = JobRecord.failed(JobId("j-7"), TaskName("echo"), 1, JobError("K", "why"))
+    val read = JobCodecs.jobRecord.decode(JobCodecs.jobRecord.encode(record))
+    assertEquals(read.map(_.error.flatMap(_.trace)), Right(None))
+  }
+
   test("an error description with the field separator in it round-trips") {
     roundTrip(JobRecord.failed(JobId("j-5"), TaskName("echo"), 1, JobError("K", "a|b|c")))
   }
