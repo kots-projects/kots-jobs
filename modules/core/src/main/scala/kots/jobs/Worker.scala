@@ -18,6 +18,7 @@ final class Worker[F[_]] private (
   revocations: Option[Revocations[F]],
   val state: Option[WorkerState[F]],
   barrier: Option[Cache[F, ChordId, ChordState]],
+  val adjustable: Option[Adjustable[F]],
 )(implicit F: Temporal[F]) {
 
   private val handling: Handling =
@@ -44,11 +45,17 @@ final class Worker[F[_]] private (
         running.get.flatMap {
           case false => F.unit
           case true =>
-            step.flatMap {
-              case Some(_) => loop
-              case None => F.sleep(settings.pollEvery) *> loop
+            adjustable.fold(F.pure(false))(_.stopping).flatMap {
+              case true => F.unit
+              case false =>
+                held(step).flatMap {
+                  case Some(_) => loop
+                  case None => F.sleep(settings.pollEvery) *> loop
+                }
             }
         }
+
+      def held[A](work: F[A]): F[A] = adjustable.fold(work)(_.within(work))
 
       Resource
         .make(List.fill(settings.concurrency max 1)(loop).traverse(F.start))(fibers =>
@@ -96,6 +103,7 @@ final class Worker[F[_]] private (
           if (job.options.trackStarted)
             write(job, JobRecord.at(job.id, job.task, JobState.Started, job.attempt))
           else F.unit
+        _ <- adjustable.traverse_(_.paced(job.task))
         produced <- watched(job, bounded(job, running))
         _ <- write(job, JobRecord.succeeded(job.id, job.task, job.attempt, produced))
         _ <- state.traverse_(_.finish(job, JobState.Success))
@@ -225,17 +233,24 @@ final class Worker[F[_]] private (
       }
 
   /** The soft limit lets a job clean up; the hard one stops it outright. */
-  private def bounded(job: JobEnvelope, work: F[Array[Byte]]): F[Array[Byte]] = {
-    def within(
+  private def bounded(job: JobEnvelope, work: F[Array[Byte]]): F[Array[Byte]] =
+    adjustable.fold(F.pure(Limits.none))(_.currentLimits).flatMap(told => within(job, work, told))
+
+  private def within(job: JobEnvelope, work: F[Array[Byte]], told: Limits): F[Array[Byte]] = {
+    def bound(
       effect: F[Array[Byte]],
       limit: Option[FiniteDuration],
       raised: FiniteDuration => Throwable,
     ): F[Array[Byte]] =
       limit.fold(effect)(bound => F.timeoutTo(effect, bound, F.raiseError[Array[Byte]](raised(bound))))
 
-    within(
-      within(work, job.options.softTimeLimit, SoftTimeLimitExceeded(job.task, _)),
-      job.options.hardTimeLimit,
+    bound(
+      bound(
+        work,
+        told.soft.get(job.task).orElse(job.options.softTimeLimit),
+        SoftTimeLimitExceeded(job.task, _),
+      ),
+      told.hard.get(job.task).orElse(job.options.hardTimeLimit),
       TimeLimitExceeded(job.task, _),
     )
   }
@@ -260,7 +275,7 @@ object Worker {
     store: Cache[F, JobId, JobRecord],
     settings: WorkerSettings = WorkerSettings.default,
   ): Worker[F] =
-    new Worker(consumer, registry, store, settings, None, Entropy.const[F](0.5d), None, None, None)
+    new Worker(consumer, registry, store, settings, None, Entropy.const[F](0.5d), None, None, None, None)
 
   /** A worker that offers a failed job again itself, on its own budget. */
   def retrying[F[_]: Temporal](
@@ -281,7 +296,7 @@ object Worker {
     settings: WorkerSettings,
     entropy: Entropy[F],
   ): Worker[F] =
-    new Worker(consumer, registry, store, settings, Some(producer), entropy, None, None, None)
+    new Worker(consumer, registry, store, settings, Some(producer), entropy, None, None, None, None)
 
   /** A worker that can say what it is doing and be told to stop a job. */
   def overseen[F[_]: Temporal](
@@ -301,6 +316,7 @@ object Worker {
         Entropy.const[F](0.5d),
         Some(revocations),
         Some(state),
+        None,
         None,
       )
     )
@@ -332,5 +348,32 @@ object Worker {
       None,
       None,
       Some(barrier),
+      None,
+    )
+
+  /** A worker whose limits, pool and lifetime a control desk may change. */
+  def managed[F[_]: Temporal](
+    consumer: Consumer[F, Array[Byte]],
+    producer: Producer[F, Array[Byte]],
+    registry: Registry[F],
+    store: Cache[F, JobId, JobRecord],
+    revocations: Revocations[F],
+    adjustable: Adjustable[F],
+    barrier: Option[Cache[F, ChordId, ChordState]],
+    settings: WorkerSettings = WorkerSettings.default,
+  ): F[Worker[F]] =
+    WorkerState.create[F].map(state =>
+      new Worker(
+        consumer,
+        registry,
+        store,
+        settings,
+        Some(producer),
+        Entropy.const[F](0.5d),
+        Some(revocations),
+        Some(state),
+        barrier,
+        Some(adjustable),
+      )
     )
 }

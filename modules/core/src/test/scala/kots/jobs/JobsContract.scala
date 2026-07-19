@@ -1576,6 +1576,209 @@ abstract class JobsContract extends CatsEffectSuite {
     }
   }
 
+  /** Where workers say they are running. A bound tier may give its own. */
+  def presences: IO[Cache[IO, String, Presence]] = MemCache.of[IO, String, Presence]
+
+  /** Where answers to control commands are left. */
+  def answers: IO[Cache[IO, String, Reply]] = MemCache.of[IO, String, Reply]
+
+  private final case class Desk(
+    bus: ControlBus[IO],
+    desk: ControlDesk[IO],
+    adjustable: Adjustable[IO],
+    worker: Worker[IO],
+    name: String,
+  )
+
+  private def desk(rig: Rig, name: String): IO[Desk] =
+    for {
+      roster <- presences.map(Roster(_))
+      replies <- answers
+      revoked <- revocations
+      adjustable <- Adjustable.create[IO](2)
+      ids <- JobIds.counting[IO](s"control-${rig.destination.name}")
+      control = Destination(s"${rig.destination.name}-control-$name")
+      _ <- rig.admin.declare(control)
+      now <- IO.realTimeInstant
+      _ <- roster.announce(Presence(name, control, now))
+      worker <- Worker.managed(
+        rig.consumer,
+        rig.producer,
+        registry,
+        rig.results,
+        revoked,
+        adjustable,
+        None,
+      )
+      state = worker.state.getOrElse(fail("a managed worker has no state"))
+      bus = ControlBus(rig.broker, roster, replies, ids)
+      sitting = ControlDesk(name, rig.broker, replies, adjustable, state, registry, rig.results, Some(revoked), control)
+    } yield Desk(bus, sitting, adjustable, worker, name)
+
+  test("a worker answers a ping and its answer is the one asked for") {
+    withRig { rig =>
+      desk(rig, "alpha").flatMap { d =>
+        for {
+          told <- d.bus.tell(d.name, Command.Ping)
+          taken <- d.desk.step.iterateUntil(_.isDefined)
+          asking <- d.bus.ask(List(d.name), Command.Ping, 5.seconds).start
+          _ <- d.desk.step.iterateUntil(_.isDefined)
+          answers <- asking.joinWithNever
+          _ <- rig.admin.delete(Destination(s"${rig.destination.name}-control-alpha")).attempt
+        } yield {
+          assertEquals(told, true, "a present worker was not reachable")
+          assertEquals(taken, Some(Command.Ping: Command))
+          assertEquals(answers, List(Answer("alpha", Some(Reply.Ok: Reply))))
+        }
+      }
+    }
+  }
+
+  test("a worker that is not present is not asked and not waited for") {
+    withRig { rig =>
+      desk(rig, "beta").flatMap { d =>
+        for {
+          told <- d.bus.tell("nobody", Command.Ping)
+          answers <- d.bus.ask(List("nobody"), Command.Ping, 100.millis)
+          _ <- rig.admin.delete(Destination(s"${rig.destination.name}-control-beta")).attempt
+        } yield {
+          assertEquals(told, false)
+          assertEquals(answers, Nil)
+        }
+      }
+    }
+  }
+
+  test("a worker that does not answer is reported as silent, not as absent") {
+    withRig { rig =>
+      desk(rig, "gamma").flatMap { d =>
+        for {
+          answers <- d.bus.ask(List(d.name), Command.Ping, 150.millis)
+          _ <- rig.admin.delete(Destination(s"${rig.destination.name}-control-gamma")).attempt
+        } yield assertEquals(answers, List(Answer("gamma", None)))
+      }
+    }
+  }
+
+  test("every command a worker takes has its own answer") {
+    withRig { rig =>
+      desk(rig, "delta").flatMap { d =>
+        for {
+          ping <- d.desk.apply(Command.Ping)
+          pool <- d.desk.apply(Command.PoolResize(5))
+          size <- d.adjustable.poolSize
+          rate <- d.desk.apply(Command.RateLimit(echo.name, Some(4.0d)))
+          limit <- d.desk.apply(Command.TimeLimit(echo.name, Some(1.second), None))
+          events <- d.desk.apply(Command.Events(false))
+          enabled <- d.adjustable.eventsEnabled
+          told <- d.adjustable.currentLimits
+          revoke <- d.desk.apply(Command.Revoke(JobId("absent"), terminate = false))
+          shutdown <- d.desk.apply(Command.Shutdown)
+          stopping <- d.adjustable.stopping
+          _ <- rig.admin.delete(Destination(s"${rig.destination.name}-control-delta")).attempt
+        } yield {
+          assertEquals(ping, Reply.Ok: Reply)
+          assertEquals(pool, Reply.Ok: Reply)
+          assertEquals(size, 5)
+          assertEquals(rate, Reply.Ok: Reply)
+          assertEquals(limit, Reply.Ok: Reply)
+          assertEquals(events, Reply.Ok: Reply)
+          assertEquals(enabled, false)
+          assertEquals(told.rate.get(echo.name), Some(4.0d))
+          assertEquals(told.soft.get(echo.name), Some(1.second))
+          assertEquals(revoke, Reply.Ok: Reply)
+          assertEquals(shutdown, Reply.Ok: Reply)
+          assertEquals(stopping, true)
+        }
+      }
+    }
+  }
+
+  test("inspection reads the worker's own state and not an estimate") {
+    withRig { rig =>
+      desk(rig, "epsilon").flatMap { d =>
+        for {
+          result <- rig.client.submit(echo, "one")
+          _ <- rig.workWith(d.worker)
+          active <- d.desk.apply(Command.Active)
+          reserved <- d.desk.apply(Command.Reserved)
+          scheduled <- d.desk.apply(Command.Scheduled)
+          registered <- d.desk.apply(Command.Registered)
+          stats <- d.desk.apply(Command.Stats)
+          where <- d.desk.apply(Command.QueryJob(result.id))
+          absent <- d.desk.apply(Command.QueryJob(JobId("never")))
+          _ <- rig.admin.delete(Destination(s"${rig.destination.name}-control-epsilon")).attempt
+        } yield {
+          assertEquals(active, Reply.Jobs(Nil): Reply)
+          assertEquals(reserved, Reply.Jobs(Nil): Reply)
+          assertEquals(scheduled, Reply.Jobs(Nil): Reply)
+          assertEquals(registered, Reply.Names(List("double", "echo", "secretive")): Reply)
+          assertEquals(stats, Reply.Counts(WorkerCounts(1L, 1L, 0L, 0L)): Reply)
+          assertEquals(where, Reply.Where(Some(JobState.Success)): Reply)
+          assertEquals(absent, Reply.Where(None): Reply)
+        }
+      }
+    }
+  }
+
+  test("a worker told to stop stops taking jobs") {
+    withRig { rig =>
+      desk(rig, "zeta").flatMap { d =>
+        for {
+          _ <- d.adjustable.stop
+          result <- rig.client.submit(echo, "one")
+          _ <- d.worker.serve.use(_ => IO.sleep(150.millis))
+          state <- result.state
+          _ <- rig.admin.delete(Destination(s"${rig.destination.name}-control-zeta")).attempt
+        } yield assertEquals(state, JobState.Pending, "a stopped worker still ran a job")
+      }
+    }
+  }
+
+  test("a rate a worker is given paces that task and no other") {
+    withRig { rig =>
+      Adjustable.create[IO](2).flatMap { adjustable =>
+        for {
+          _ <- adjustable.rateLimit(echo.name, Some(25.0d))
+          started <- IO.monotonic
+          _ <- List.range(0, 4).traverse_(_ => adjustable.paced(echo.name))
+          paced <- IO.monotonic
+          _ <- List.range(0, 4).traverse_(_ => adjustable.paced(double.name))
+          free <- IO.monotonic
+        } yield {
+          assert(paced - started >= 100.millis, s"four at twenty-five a second took ${paced - started}")
+          assert(free - paced < 50.millis, "a task with no rate was paced anyway")
+        }
+      }
+    }
+  }
+
+  test("a command and its answer survive the journey") {
+    val commands = List[Command](
+      Command.Ping,
+      Command.Shutdown,
+      Command.PoolResize(4),
+      Command.RateLimit(TaskName("t"), Some(2.5d)),
+      Command.RateLimit(TaskName("t"), None),
+      Command.TimeLimit(TaskName("t"), Some(1.second), Some(2.seconds)),
+      Command.Revoke(JobId("j"), terminate = true),
+      Command.Events(false),
+      Command.Active,
+      Command.Reserved,
+      Command.Scheduled,
+      Command.Registered,
+      Command.Stats,
+      Command.QueryJob(JobId("j")),
+    )
+    commands.foreach(command =>
+      assertEquals(
+        ControlCodec.command.decode(ControlCodec.command.encode(command)),
+        Right(command),
+      )
+    )
+    assert(ControlCodec.command.decode("invented".getBytes("UTF-8")).isLeft)
+  }
+
   test("a drained destination hands out nothing and reports no depth") {
     withRig { rig =>
       for {
