@@ -1,0 +1,128 @@
+package kots.jobs.protocol
+
+import io.circe.{Json, parser}
+import kots.jobs._
+import kots.messaging.{Envelope, Message, MessageProperties}
+
+import java.nio.charset.StandardCharsets.UTF_8
+import java.time.format.DateTimeFormatter
+import java.time.{Instant, ZoneOffset}
+import scala.concurrent.duration._
+
+/** The reference implementation's own message: identity and options in the
+  * headers, positional and keyword arguments in the body. */
+object TaskProtocolV2 {
+
+  val contentType: ContentType = ContentType("application/json")
+  private val iso = DateTimeFormatter.ISO_OFFSET_DATE_TIME.withZone(ZoneOffset.UTC)
+
+  private def text(value: String): Json = Json.fromString(value)
+
+  private def moment(at: FiniteDuration): String = iso.format(Instant.ofEpochMilli(at.toMillis))
+
+  private def read(moment: String): Option[FiniteDuration] =
+    try Some(java.time.OffsetDateTime.parse(moment).toInstant.toEpochMilli.millis)
+    catch { case _: RuntimeException => None }
+
+  /** Writes a job as a message the reference implementation would execute.
+    * The arguments are carried as the single positional argument the codec
+    * produced, because a typed task has one. */
+  def write(job: JobEnvelope, origin: String): Message[Array[Byte]] = {
+    val headers = List(
+      "lang" -> text("py"),
+      "task" -> text(job.task.value),
+      "id" -> text(job.id.value),
+      "root_id" -> text(job.id.value),
+      "retries" -> Json.fromInt(job.attempt - 1),
+      "origin" -> text(origin),
+      "ignore_result" -> Json.fromBoolean(job.options.ignoreResult),
+      "timelimit" -> Json.arr(
+        job.options.hardTimeLimit.fold(Json.Null)(limit => Json.fromLong(limit.toSeconds)),
+        job.options.softTimeLimit.fold(Json.Null)(limit => Json.fromLong(limit.toSeconds)),
+      ),
+      "eta" -> Json.Null,
+      "expires" -> job.expiresAt.fold(Json.Null)(at => text(moment(at))),
+      "group" -> Json.Null,
+      "parent_id" -> Json.Null,
+      "shadow" -> Json.Null,
+      "argsrepr" -> Json.Null,
+      "kwargsrepr" -> Json.Null,
+      "stamped_headers" -> (
+        if (job.stamps.isEmpty) Json.Null
+        else Json.arr(job.stamps.toList.map(_.name).sorted.map(text): _*)
+      ),
+      "stamps" -> Json.obj(job.stamps.toList.sortBy(_.name).map(s => s.name -> text(s.value)): _*),
+    )
+
+    val body = Json.arr(
+      Json.arr(text(new String(job.args, UTF_8))),
+      Json.obj(),
+      Json.obj(
+        "callbacks" -> Json.Null,
+        "errbacks" -> Json.Null,
+        "chain" -> Json.Null,
+        "chord" -> Json.Null,
+      ),
+    )
+
+    Message(
+      body.noSpaces.getBytes(UTF_8),
+      headers.map { case (name, value) =>
+        name -> (if (value.isString) value.asString.getOrElse("") else value.noSpaces)
+      }.toMap,
+      None,
+      MessageProperties.default
+        .withContentType(contentType.value)
+        .withCorrelationId(job.id.value),
+    )
+  }
+
+  /** Reads a message the reference implementation wrote. A message that is
+    * not one is a parse failure, never a guess. */
+  def read(envelope: Envelope[Array[Byte]]): Either[JobFailure, JobEnvelope] = {
+    val headers = envelope.message.headers
+
+    def required(name: String): Either[JobFailure, String] =
+      headers.get(name).filter(_.nonEmpty).toRight(JobFailure.Malformed(name))
+
+    for {
+      id <- required("id")
+      task <- required("task")
+      body <- parser
+        .parse(new String(envelope.message.payload, UTF_8))
+        .left
+        .map(_ => JobFailure.Undecodable(TaskName(task)))
+      args <- body.asArray
+        .flatMap(_.headOption)
+        .flatMap(_.asArray)
+        .toRight(JobFailure.Undecodable(TaskName(task)))
+      first = args.headOption.flatMap(_.asString).getOrElse("")
+      retries = headers.get("retries").flatMap(_.toIntOption).getOrElse(0)
+      limits = headers.get("timelimit").flatMap(parser.parse(_).toOption).flatMap(_.asArray)
+      hard = limits.flatMap(_.lift(0)).flatMap(_.asNumber).map(_.toDouble.toLong.seconds)
+      soft = limits.flatMap(_.lift(1)).flatMap(_.asNumber).map(_.toDouble.toLong.seconds)
+      stamps = headers.collect {
+        case (name, value) if name == "stamps" =>
+          parser
+            .parse(value)
+            .toOption
+            .flatMap(_.asObject)
+            .map(_.toList.flatMap { case (key, json) => json.asString.map(Stamp(key, _)) })
+            .getOrElse(Nil)
+      }.flatten.toSet
+    } yield JobEnvelope(
+      JobId(id),
+      TaskName(task),
+      first.getBytes(UTF_8),
+      JobOptions.default.copy(
+        ignoreResult = headers.get("ignore_result").contains("true"),
+        softTimeLimit = soft,
+        hardTimeLimit = hard,
+      ),
+      retries + 1,
+      headers.get("expires").filter(_.nonEmpty).flatMap(read),
+      stamps,
+      contentType,
+    )
+  }
+}

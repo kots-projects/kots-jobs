@@ -15,7 +15,7 @@ lazy val commonSettings = Seq(
 lazy val root = (project in file("."))
   .settings(commonSettings)
   .settings(name := "kots-jobs", publish / skip := true)
-  .aggregate(core, mem, bound, prometheus, security, http, stream, interop)
+  .aggregate(core, mem, bound, prometheus, security, http, stream, interop, protocol)
 
 lazy val core = project
   .in(file("modules/core"))
@@ -29,6 +29,13 @@ lazy val mem = project
   .settings(name := "kots-jobs-mem")
   .settings(libraryDependencies ++= Seq(messagingMem, cacheMem))
   .dependsOn(core % "compile->compile;test->test")
+
+lazy val protocol = project
+  .in(file("modules/protocol"))
+  .settings(commonSettings)
+  .settings(name := "kots-jobs-protocol")
+  .settings(libraryDependencies ++= Seq(circeCore, circeParser))
+  .dependsOn(core % "compile->compile;test->test", mem % "test->compile")
 
 lazy val stream = project
   .in(file("modules/stream"))
