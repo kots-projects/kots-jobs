@@ -42,6 +42,28 @@ class BoundJobsSuite extends JobsContract {
       )
     }
 
+  override def runs: IO[Cache[IO, String, LastRun]] =
+    IO {
+      RedisCache.of[IO, String, LastRun](
+        redis._1,
+        JobCodecs.entryName,
+        JobCodecs.lastRun,
+        s"$namespace-runs-${UUID.randomUUID()}",
+        None,
+      )
+    }
+
+  override def leases: IO[Cache[IO, String, Lease]] =
+    IO {
+      RedisCache.of[IO, String, Lease](
+        redis._1,
+        JobCodecs.entryName,
+        JobCodecs.lease,
+        s"$namespace-leases-${UUID.randomUUID()}",
+        None,
+      )
+    }
+
   override def revocations: IO[Revocations[IO]] =
     IO {
       Revocations(
