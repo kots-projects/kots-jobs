@@ -24,7 +24,24 @@ object JobState {
   case object Retry extends JobState("retry", 7)
   case object Pending extends JobState("pending", 8)
 
-  val all: List[JobState] = List(Success, Failure, Revoked, Started, Received, Rejected, Retry, Pending)
+  /** A job whose result was asked to be forgotten. The reference ranks a
+    * state it does not know between failure and revoked; this is that rank. */
+  case object Ignored extends JobState("ignored", 2)
+
+  val all: List[JobState] =
+    List(Success, Failure, Ignored, Revoked, Started, Received, Rejected, Retry, Pending)
+
+  /** Finished, however it finished. */
+  val ready: Set[JobState] = Set(Success, Failure, Revoked)
+
+  /** Not finished yet. */
+  val unready: Set[JobState] = Set(Pending, Received, Started, Rejected, Retry)
+
+  /** Ended in an error of some kind. */
+  val exceptional: Set[JobState] = Set(Retry, Failure, Revoked)
+
+  /** Ended in an error a caller awaiting the job should be given. */
+  val propagating: Set[JobState] = Set(Failure, Revoked)
 
   def byName(value: String): Option[JobState] = all.find(_.name == value)
 }
