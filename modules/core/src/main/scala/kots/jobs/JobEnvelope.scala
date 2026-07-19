@@ -18,7 +18,11 @@ final case class JobEnvelope(
   onSuccess: Option[Step] = None,
   onError: Option[Step] = None,
   chord: Option[ChordRef] = None,
+  seal: Option[String] = None,
 ) {
+
+  /** The same envelope, carrying the seal given. */
+  def sealedWith(value: String): JobEnvelope = copy(seal = Some(value))
 
   /** The same job, labelled so a whole branch can be revoked at once. */
   def stamped(stamp: Stamp): JobEnvelope = copy(stamps = stamps + stamp)
@@ -48,6 +52,7 @@ final case class JobEnvelope(
           )
         ) ++
         stamps.map(s => s"${JobEnvelope.stampPrefix}${s.name}" -> s.value) ++
+        seal.map(JobEnvelope.sealHeader -> _) ++
         JobOptions.headers(options),
       None,
     )
@@ -73,6 +78,7 @@ object JobEnvelope {
   val continuationHeader: String = "job-continuation"
   val onSuccessHeader: String = "job-on-success"
   val onErrorHeader: String = "job-on-error"
+  val sealHeader: String = "job-seal"
   val chordIdHeader: String = "job-chord-id"
   val chordIndexHeader: String = "job-chord-index"
   val chordSizeHeader: String = "job-chord-size"
@@ -106,6 +112,7 @@ object JobEnvelope {
           size <- headers.get(chordSizeHeader).flatMap(_.toIntOption).filter(_ > 0)
           callback <- headers.get(chordCallbackHeader).flatMap(Continuation.read(_).headOption)
         } yield ChordRef(ChordId(id), index, size, callback),
+        headers.get(sealHeader).filter(_.nonEmpty),
       )
     }
 

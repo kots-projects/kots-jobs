@@ -12,11 +12,16 @@ final class Client[F[_]] private (
   ids: JobIds[F],
   store: Cache[F, JobId, JobRecord],
   events: Events[F],
+  signer: Signer[F],
 )(implicit F: Temporal[F]) {
+
+  /** The same client, sealing everything it publishes. */
+  def sealing(seal: Signer[F]): Client[F] =
+    new Client(producers, routes, ids, store, events, seal)
 
   /** The same client, telling a feed about everything it publishes. */
   def telling(feed: Events[F]): Client[F] =
-    new Client(producers, routes, ids, store, feed)
+    new Client(producers, routes, ids, store, feed, signer)
 
   private def sent(id: JobId, task: TaskName): F[Unit] =
     F.realTimeInstant.flatMap(now => events.emit(JobEvent.Sent(id, task, now)))
@@ -54,10 +59,11 @@ final class Client[F[_]] private (
         producers.get(route.destination),
         JobFailure.Unroutable(task.name, route.destination.name),
       )
+      sealed_ <- signer.seal(envelope)
       _ <-
         if (options.ignoreResult) F.unit
         else Results.record(store, JobRecord.pending(id, task.name)).void
-      message = routed(envelope.message, route)
+      message = routed(sealed_.message, route)
       _ <- options.countdown.fold(producer.send(message))(producer.sendAfter(message, _))
       _ <- sent(id, task.name)
     } yield new JobResult(id, task.result, store)
@@ -171,7 +177,7 @@ object Client {
     ids: JobIds[F],
     store: Cache[F, JobId, JobRecord],
   ): Client[F] =
-    new Client(Map(destination -> producer), Routes.to(destination), ids, store, Events.noop[F])
+    new Client(Map(destination -> producer), Routes.to(destination), ids, store, Events.noop[F], Signer.none[F])
 
   /** A client that opens one producer per destination its table names. */
   def routed[F[_]: Temporal](
@@ -183,5 +189,5 @@ object Client {
     routes.destinations.toList
       .sortBy(_.name)
       .traverse(destination => broker.producer(destination).map(destination -> _))
-      .map(opened => new Client(opened.toMap, routes, ids, store, Events.noop[F]))
+      .map(opened => new Client(opened.toMap, routes, ids, store, Events.noop[F], Signer.none[F]))
 }
