@@ -20,12 +20,19 @@ trait Task[F[_], A, B] { self =>
   /** Whether a failure of this kind is worth offering the job again for. */
   def retryable(error: Throwable): Boolean = true
 
+  /** Whether a failure of this kind is one this task expects, so a monitor
+    * need not treat it as something gone wrong. The reference calls these
+    * a task's `throws`. */
+  def expected(error: Throwable): Boolean = false
+
   /** The same task seen as bytes, which is how a worker resolves it. */
   final def erased(implicit F: MonadThrow[F]): ErasedTask[F] =
     new ErasedTask[F] {
       val name: TaskName = self.name
 
       override def retryable(error: Throwable): Boolean = self.retryable(error)
+
+      override def expected(error: Throwable): Boolean = self.expected(error)
 
       override val contentType: ContentType = self.contentType
 
@@ -52,11 +59,22 @@ object Task {
     produced: Codec[B],
     again: Throwable => Boolean,
   )(effect: A => F[B]): Task[F, A, B] =
+    expecting(taskName, argument, produced, again, _ => false)(effect)
+
+  /** The same, also stating which failures this task expects. */
+  def expecting[F[_], A, B](
+    taskName: TaskName,
+    argument: Codec[A],
+    produced: Codec[B],
+    again: Throwable => Boolean,
+    foreseen: Throwable => Boolean,
+  )(effect: A => F[B]): Task[F, A, B] =
     new Task[F, A, B] {
       val name: TaskName = taskName
       val args: Codec[A] = argument
       val result: Codec[B] = produced
       override def retryable(error: Throwable): Boolean = again(error)
+      override def expected(error: Throwable): Boolean = foreseen(error)
       def run(value: A): F[B] = effect(value)
     }
 }
@@ -64,6 +82,9 @@ object Task {
 /** A task whose argument and result are bytes, so many can share a registry. */
 trait ErasedTask[F[_]] {
   def name: TaskName
+
+  /** Whether a failure of this kind is one this task expects. */
+  def expected(error: Throwable): Boolean = false
 
   /** What this task reads its arguments from. */
   def contentType: ContentType = ContentType.default
