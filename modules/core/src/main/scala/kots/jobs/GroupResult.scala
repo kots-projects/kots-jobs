@@ -20,6 +20,13 @@ final class GroupResult[F[_], B](
 
   def states: F[List[JobState]] = ids.traverse(Results.state(store, _))
 
+  /** How many members have finished, however they finished. */
+  def completedCount: F[Int] = states.map(_.count(_.ready))
+
+  /** Keeps the group's members under a name, so a handle can be rebuilt. */
+  def save(groups: Cache[F, String, List[JobId]], under: String): F[Unit] =
+    groups.put(under, ids)
+
   def ready: F[Boolean] = states.map(_.forall(_.ready))
 
   /** What each member produced, or why it did not, in the group's own order. */
@@ -39,4 +46,16 @@ final class GroupResult[F[_], B](
     handles.traverse(_.await(within, every))
 
   def forget: F[Unit] = ids.traverse_(Results.forget(store, _))
+}
+
+object GroupResult {
+
+  /** The handle a group was saved under, or nothing if it was not. */
+  def restore[F[_]: Temporal, B](
+    groups: Cache[F, String, List[JobId]],
+    under: String,
+    codec: Codec[B],
+    store: Cache[F, JobId, JobRecord],
+  ): F[Option[GroupResult[F, B]]] =
+    groups.get(under).map(_.map(new GroupResult(_, codec, store)))
 }
