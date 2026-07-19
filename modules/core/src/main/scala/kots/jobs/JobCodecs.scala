@@ -1,0 +1,95 @@
+package kots.jobs
+
+import kots.cache.{Codec, CodecError}
+
+import java.nio.charset.StandardCharsets.UTF_8
+import java.util.Base64
+
+/** Text codecs for what a store outside this process has to hold. */
+object JobCodecs {
+
+  private val encoder = Base64.getEncoder
+  private val decoder = Base64.getDecoder
+
+  val jobId: Codec[JobId] =
+    new Codec[JobId] {
+      def encode(value: JobId): String = value.value
+      def decode(text: String): Either[CodecError, JobId] =
+        if (text.isEmpty) Left(CodecError("an empty job identity")) else Right(JobId(text))
+    }
+
+  val stamp: Codec[Stamp] =
+    new Codec[Stamp] {
+      def encode(value: Stamp): String = join(List(value.name, value.value))
+      def decode(text: String): Either[CodecError, Stamp] =
+        split(text, 2).map(parts => Stamp(parts.head, parts(1)))
+    }
+
+  val revocation: Codec[Revocation] =
+    new Codec[Revocation] {
+      def encode(value: Revocation): String = value.terminate.toString
+      def decode(text: String): Either[CodecError, Revocation] =
+        text match {
+          case "true" => Right(Revocation(terminate = true))
+          case "false" => Right(Revocation(terminate = false))
+          case _ => Left(CodecError("not a revocation"))
+        }
+    }
+
+  val jobRecord: Codec[JobRecord] =
+    new Codec[JobRecord] {
+
+      def encode(value: JobRecord): String =
+        join(
+          List(
+            value.id.value,
+            value.task.value,
+            value.state.name,
+            value.attempt.toString,
+            value.result.fold("")(bytes => encoder.encodeToString(bytes)),
+            value.error.fold("")(_.kind),
+            value.error.fold("")(_.description),
+          )
+        )
+
+      def decode(text: String): Either[CodecError, JobRecord] =
+        for {
+          parts <- split(text, 7)
+          state <- JobState.byName(parts(2)).toRight(CodecError("not a known state"))
+          attempt <- parts(3).toIntOption.toRight(CodecError("not an attempt number"))
+          result <- bytesOf(parts(4))
+        } yield JobRecord(
+          JobId(parts.head),
+          TaskName(parts(1)),
+          state,
+          attempt,
+          result,
+          if (parts(5).isEmpty) None else Some(JobError(parts(5), parts(6))),
+        )
+    }
+
+  private def join(parts: List[String]): String =
+    parts.map(part => encoder.encodeToString(part.getBytes(UTF_8))).mkString("|")
+
+  private def split(text: String, expected: Int): Either[CodecError, List[String]] = {
+    val parts = text.split("\\|", -1).toList
+    if (parts.sizeIs != expected) Left(CodecError(s"expected $expected fields"))
+    else
+      parts.foldRight[Either[CodecError, List[String]]](Right(Nil)) { (part, acc) =>
+        for {
+          rest <- acc
+          decoded <- textOf(part)
+        } yield decoded :: rest
+      }
+  }
+
+  private def textOf(part: String): Either[CodecError, String] =
+    try Right(new String(decoder.decode(part), UTF_8))
+    catch { case _: IllegalArgumentException => Left(CodecError("a field is not readable")) }
+
+  private def bytesOf(text: String): Either[CodecError, Option[Array[Byte]]] =
+    if (text.isEmpty) Right(None)
+    else
+      try Right(Some(decoder.decode(text)))
+      catch { case _: IllegalArgumentException => Left(CodecError("a result is not readable")) }
+}
