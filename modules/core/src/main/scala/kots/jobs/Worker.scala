@@ -15,6 +15,8 @@ final class Worker[F[_]] private (
   settings: WorkerSettings,
   republish: Option[Producer[F, Array[Byte]]],
   entropy: Entropy[F],
+  revocations: Option[Revocations[F]],
+  val state: Option[WorkerState[F]],
 )(implicit F: Temporal[F]) {
 
   private val handling: Handling =
@@ -65,12 +67,21 @@ final class Worker[F[_]] private (
     F.fromEither(JobEnvelope.read(envelope)).flatMap(run)
 
   private def run(job: JobEnvelope): F[Settlement] =
+    state.traverse_(_.reserve(job)) *> decide(job)
+
+  private def decide(job: JobEnvelope): F[Settlement] =
     F.realTime.flatMap { now =>
-      if (job.expired(now))
-        write(job, JobRecord.at(job.id, job.task, JobState.Revoked, job.attempt))
-          .as(Settlement.Done: Settlement)
-      else attempt(job)
+      if (job.expired(now)) revoke(job)
+      else
+        revocations.fold(F.pure(Option.empty[Revocation]))(_.of(job)).flatMap {
+          case Some(_) => revoke(job)
+          case None => attempt(job)
+        }
     }
+
+  private def revoke(job: JobEnvelope): F[Settlement] =
+    write(job, JobRecord.at(job.id, job.task, JobState.Revoked, job.attempt)) *>
+      state.traverse_(_.finish(job, JobState.Revoked)).as(Settlement.Done: Settlement)
 
   private def attempt(job: JobEnvelope): F[Settlement] = {
     val work =
@@ -81,17 +92,34 @@ final class Worker[F[_]] private (
           if (job.options.trackStarted)
             write(job, JobRecord.at(job.id, job.task, JobState.Started, job.attempt))
           else F.unit
-        produced <- bounded(job, running)
+        produced <- watched(job, bounded(job, running))
         _ <- write(job, JobRecord.succeeded(job.id, job.task, job.attempt, produced))
+        _ <- state.traverse_(_.finish(job, JobState.Success))
       } yield Settlement.Done: Settlement
 
     work.handleErrorWith {
       case failure: JobFailure =>
         write(job, JobRecord.rejected(job.id, job.task, job.attempt, JobError.of(failure))) *>
+          state.traverse_(_.finish(job, JobState.Rejected)) *>
           F.raiseError[Settlement](failure)
+      case _: JobRevoked =>
+        revoke(job)
       case error => failed(job, error)
     }
   }
+
+  /** Runs the job while this worker can be told to stop it. */
+  private def watched(job: JobEnvelope, work: F[Array[Byte]]): F[Array[Byte]] =
+    state match {
+      case None => work
+      case Some(held) =>
+        held.start(job).flatMap { stop =>
+          F.race(work, stop.get.as(JobRevoked(job.id, job.task))).flatMap {
+            case Left(produced) => F.pure(produced)
+            case Right(revoked) => F.raiseError[Array[Byte]](revoked)
+          }
+        }
+    }
 
   /** A failure that may be tried again is re-offered; the last one stands. */
   private def failed(job: JobEnvelope, error: Throwable): F[Settlement] = {
@@ -104,9 +132,11 @@ final class Worker[F[_]] private (
             JobOptions.retryBackoff.next[F](job.attempt)(F, entropy)
           )(F.pure)
           _ <- producer.sendAfter(job.nextAttempt.message, delay)
+          _ <- state.traverse_(_.finish(job, JobState.Retry))
         } yield Settlement.Done: Settlement
       case _ =>
         write(job, JobRecord.failed(job.id, job.task, job.attempt, JobError.of(error))) *>
+          state.traverse_(_.finish(job, JobState.Failure)) *>
           F.raiseError[Settlement](error)
     }
   }
@@ -147,7 +177,7 @@ object Worker {
     store: Cache[F, JobId, JobRecord],
     settings: WorkerSettings = WorkerSettings.default,
   ): Worker[F] =
-    new Worker(consumer, registry, store, settings, None, Entropy.const[F](0.5d))
+    new Worker(consumer, registry, store, settings, None, Entropy.const[F](0.5d), None, None)
 
   /** A worker that offers a failed job again itself, on its own budget. */
   def retrying[F[_]: Temporal](
@@ -168,7 +198,28 @@ object Worker {
     settings: WorkerSettings,
     entropy: Entropy[F],
   ): Worker[F] =
-    new Worker(consumer, registry, store, settings, Some(producer), entropy)
+    new Worker(consumer, registry, store, settings, Some(producer), entropy, None, None)
+
+  /** A worker that can say what it is doing and be told to stop a job. */
+  def overseen[F[_]: Temporal](
+    consumer: Consumer[F, Array[Byte]],
+    registry: Registry[F],
+    store: Cache[F, JobId, JobRecord],
+    revocations: Revocations[F],
+    settings: WorkerSettings = WorkerSettings.default,
+  ): F[Worker[F]] =
+    WorkerState.create[F].map(state =>
+      new Worker(
+        consumer,
+        registry,
+        store,
+        settings,
+        None,
+        Entropy.const[F](0.5d),
+        Some(revocations),
+        Some(state),
+      )
+    )
 
   /** The same worker, taking jobs no faster than the stated rate. */
   def paced[F[_]: Temporal](
