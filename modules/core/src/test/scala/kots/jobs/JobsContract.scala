@@ -19,9 +19,16 @@ private[jobs] final case class Rig(
   admin: Admin[IO],
   registry: Registry[IO],
 ) {
-  def step: IO[Option[Envelope[Array[Byte]]]] = Worker.step(consumer, registry, results)
+  val worker: Worker[IO] = Worker(consumer, registry, results)
 
-  def drain: IO[Int] = Worker.drain(consumer, registry, results)
+  def step: IO[Option[Envelope[Array[Byte]]]] = worker.step
+
+  def drain: IO[Int] = worker.drain
+
+  def workerFor(extra: Registry[IO]): Worker[IO] = Worker(consumer, extra, results)
+
+  def retryingWorker(extra: Registry[IO]): Worker[IO] =
+    Worker.retrying(consumer, producer, extra, results)
 
   def stateOf(id: JobId): IO[JobState] = Results.state(results, id)
 
@@ -202,9 +209,9 @@ abstract class JobsContract extends CatsEffectSuite {
         val handle = new JobResult(JobId("flaky-1"), Codecs.text, rig.results)
         for {
           _ <- rig.producer.send(job.message)
-          _ <- Worker.step(rig.consumer, withFlaky, rig.results)
+          _ <- rig.workerFor(withFlaky).step
           failed <- rig.stateOf(JobId("flaky-1"))
-          _ <- Worker.step(rig.consumer, withFlaky, rig.results)
+          _ <- rig.workerFor(withFlaky).step
           out <- handle.poll
           spent <- attempts.get
         } yield {
@@ -302,7 +309,7 @@ abstract class JobsContract extends CatsEffectSuite {
           )
         for {
           result <- rig.client.submit(watched, "one", JobOptions.default.trackingStarted)
-          _ <- Worker.step(rig.consumer, registry.register(watched), rig.results)
+          _ <- rig.workerFor(registry.register(watched)).step
           during <- seen.get
           after <- result.state
         } yield {
@@ -322,7 +329,7 @@ abstract class JobsContract extends CatsEffectSuite {
           )
         for {
           _ <- rig.client.submit(quiet, "one")
-          _ <- Worker.step(rig.consumer, registry.register(quiet), rig.results)
+          _ <- rig.workerFor(registry.register(quiet)).step
           during <- seen.get
         } yield assertEquals(during, Some(JobState.Pending))
       }
@@ -342,7 +349,7 @@ abstract class JobsContract extends CatsEffectSuite {
         val all = registry.register(crowded)
         for {
           _ <- List.range(0, 12).traverse_(n => rig.client.submit(crowded, n.toString))
-          _ <- Worker.serve(rig.consumer, all, rig.results, settings).use(_ => IO.sleep(300.millis))
+          _ <- Worker(rig.consumer, all, rig.results, settings).serve.use(_ => IO.sleep(300.millis))
           highest <- peak.get
           left <- rig.admin.depth(destination)
         } yield {
@@ -363,8 +370,8 @@ abstract class JobsContract extends CatsEffectSuite {
           )
         for {
           result <- rig.client.submit(slow, "one")
-          _ <- Worker
-            .serve(rig.consumer, registry.register(slow), rig.results, WorkerSettings.default)
+          _ <- Worker(rig.consumer, registry.register(slow), rig.results, WorkerSettings.default)
+            .serve
             .use(_ => IO.sleep(30.millis))
           done <- finished.get
           state <- result.state
@@ -419,7 +426,7 @@ abstract class JobsContract extends CatsEffectSuite {
             "one",
             JobOptions.default.withSoftTimeLimit(50.millis),
           )
-          _ <- Worker.step(rig.consumer, registry.register(endless), rig.results)
+          _ <- rig.workerFor(registry.register(endless)).step
           held <- rig.recordOf(result.id)
           tidied <- cleaned.get
         } yield {
@@ -441,7 +448,7 @@ abstract class JobsContract extends CatsEffectSuite {
           "one",
           JobOptions.default.withHardTimeLimit(50.millis),
         )
-        _ <- Worker.step(rig.consumer, registry.register(endless), rig.results)
+        _ <- rig.workerFor(registry.register(endless)).step
         held <- rig.recordOf(result.id)
       } yield {
         assertEquals(held.map(_.state), Some(JobState.Failure))
@@ -460,7 +467,7 @@ abstract class JobsContract extends CatsEffectSuite {
           "one",
           JobOptions.default.withSoftTimeLimit(30.millis).withHardTimeLimit(2.seconds),
         )
-        _ <- Worker.step(rig.consumer, registry.register(endless), rig.results)
+        _ <- rig.workerFor(registry.register(endless)).step
         held <- rig.recordOf(result.id)
       } yield assertEquals(
         held.flatMap(_.error).map(_.kind),
@@ -492,7 +499,7 @@ abstract class JobsContract extends CatsEffectSuite {
       rig.broker.consumer(destination, held).use { consumer =>
         for {
           result <- rig.client.submit(slow, "one")
-          _ <- Worker.step(consumer, registry.register(slow), rig.results, WorkerSettings.default.holdingFor(lease))
+          _ <- Worker(consumer, registry.register(slow), rig.results, WorkerSettings.default.holdingFor(lease)).step
           out <- result.poll
           depth <- rig.admin.depth(destination)
         } yield {
@@ -513,12 +520,200 @@ abstract class JobsContract extends CatsEffectSuite {
         case (first, second) =>
           for {
             _ <- rig.client.submit(slow, "one")
-            running <- Worker.step(first, registry.register(slow), rig.results).start
+            running <- Worker(first, registry.register(slow), rig.results).step.start
             _ <- IO.sleep(250.millis)
             offered <- second.receive
             _ <- running.cancel
           } yield assert(offered.isDefined, "an unrenewed lease did not lapse")
       }
+    }
+  }
+
+  test("a job that fails is offered again until its budget is spent") {
+    withRig { rig =>
+      Ref.of[IO, Int](0).flatMap { attempts =>
+        val doomed: Task[IO, String, String] =
+          Task.of(TaskName("doomed"), Codecs.text, Codecs.text)(_ =>
+            attempts.update(_ + 1) *> IO.raiseError[String](new RuntimeException("always"))
+          )
+        val all = registry.register(doomed)
+        val options = JobOptions.default.withMaxAttempts(3).retryingAfter(1.milli)
+        for {
+          result <- rig.client.submit(doomed, "one", options)
+          _ <- rig.retryingWorker(all).step
+          first <- result.state
+          _ <- IO.sleep(20.millis)
+          _ <- rig.retryingWorker(all).step
+          second <- result.state
+          _ <- IO.sleep(20.millis)
+          _ <- rig.retryingWorker(all).step
+          held <- rig.recordOf(result.id)
+          spent <- attempts.get
+        } yield {
+          assertEquals(first, JobState.Retry)
+          assertEquals(second, JobState.Retry)
+          assertEquals(held.map(_.state), Some(JobState.Failure))
+          assertEquals(held.map(_.attempt), Some(3))
+          assertEquals(spent, 3)
+        }
+      }
+    }
+  }
+
+  test("a job that fails then succeeds reports the attempt that worked") {
+    withRig { rig =>
+      Ref.of[IO, Int](0).flatMap { attempts =>
+        val eventually: Task[IO, String, String] =
+          Task.of(TaskName("eventually"), Codecs.text, Codecs.text)(value =>
+            attempts.updateAndGet(_ + 1).flatMap {
+              case n if n < 3 => IO.raiseError[String](new RuntimeException("not yet"))
+              case _ => IO.pure(value)
+            }
+          )
+        val all = registry.register(eventually)
+        val options = JobOptions.default.withMaxAttempts(5).retryingAfter(1.milli)
+        for {
+          result <- rig.client.submit(eventually, "one", options)
+          _ <- List.range(0, 3).traverse_(_ => rig.retryingWorker(all).step *> IO.sleep(20.millis))
+          out <- result.poll
+          held <- rig.recordOf(result.id)
+        } yield {
+          assertEquals(out, Some("one"))
+          assertEquals(held.map(_.attempt), Some(3))
+        }
+      }
+    }
+  }
+
+  test("a failure the task does not retry for is final on its first attempt") {
+    withRig { rig =>
+      Ref.of[IO, Int](0).flatMap { attempts =>
+        val fussy: Task[IO, String, String] =
+          Task.retrying[IO, String, String](
+            TaskName("fussy"),
+            Codecs.text,
+            Codecs.text,
+            error => !error.isInstanceOf[IllegalArgumentException],
+          )(_ =>
+            attempts.update(_ + 1) *> IO.raiseError[String](new IllegalArgumentException("no"))
+          )
+        val all = registry.register(fussy)
+        for {
+          result <- rig.client.submit(fussy, "one", JobOptions.default.withMaxAttempts(5))
+          _ <- rig.retryingWorker(all).step
+          held <- rig.recordOf(result.id)
+          spent <- attempts.get
+        } yield {
+          assertEquals(held.map(_.state), Some(JobState.Failure))
+          assertEquals(held.map(_.attempt), Some(1))
+          assertEquals(spent, 1)
+        }
+      }
+    }
+  }
+
+  test("a failure the task does retry for is offered again") {
+    withRig { rig =>
+      Ref.of[IO, Int](0).flatMap { attempts =>
+        val fussy: Task[IO, String, String] =
+          Task.retrying[IO, String, String](
+            TaskName("fussy"),
+            Codecs.text,
+            Codecs.text,
+            error => !error.isInstanceOf[IllegalArgumentException],
+          )(_ =>
+            attempts.update(_ + 1) *> IO.raiseError[String](new IllegalStateException("later"))
+          )
+        val all = registry.register(fussy)
+        val options = JobOptions.default.withMaxAttempts(2).retryingAfter(1.milli)
+        for {
+          result <- rig.client.submit(fussy, "one", options)
+          _ <- rig.retryingWorker(all).step
+          state <- result.state
+          _ <- IO.sleep(20.millis)
+          _ <- rig.retryingWorker(all).step
+          spent <- attempts.get
+        } yield {
+          assertEquals(state, JobState.Retry)
+          assertEquals(spent, 2)
+        }
+      }
+    }
+  }
+
+  test("a job given a countdown is not offered before it elapses") {
+    withRig { rig =>
+      for {
+        _ <- rig.client.submit(echo, "one", JobOptions.default.after(1.hour))
+        immediately <- rig.step
+        depth <- rig.admin.depth(destination)
+      } yield {
+        assertEquals(immediately, None)
+        assertEquals(depth.getOrElse(1L), 1L, "a job waiting for its countdown was lost")
+      }
+    }
+  }
+
+  test("a job given a short countdown runs once it elapses") {
+    withRig { rig =>
+      for {
+        result <- rig.client.submit(echo, "one", JobOptions.default.after(30.millis))
+        early <- rig.step
+        _ <- IO.sleep(60.millis)
+        _ <- rig.step
+        out <- result.poll
+      } yield {
+        assertEquals(early, None)
+        assertEquals(out, Some("one"))
+      }
+    }
+  }
+
+  test("a job past its expiry is revoked and never runs") {
+    withRig { rig =>
+      Ref.of[IO, Boolean](false).flatMap { ran =>
+        val watched: Task[IO, String, String] =
+          Task.of(TaskName("watched"), Codecs.text, Codecs.text)(value => ran.set(true).as(value))
+        val all = registry.register(watched)
+        for {
+          result <- rig.client.submit(watched, "one", JobOptions.default.expiringAfter(20.millis))
+          _ <- IO.sleep(50.millis)
+          _ <- rig.workerFor(all).step
+          state <- result.state
+          executed <- ran.get
+          depth <- rig.admin.depth(destination)
+        } yield {
+          assertEquals(state, JobState.Revoked)
+          assertEquals(executed, false)
+          assertEquals(depth.getOrElse(0L), 0L)
+        }
+      }
+    }
+  }
+
+  test("a job inside its expiry runs as usual") {
+    withRig { rig =>
+      for {
+        result <- rig.client.submit(echo, "one", JobOptions.default.expiringAfter(1.hour))
+        _ <- rig.step
+        out <- result.poll
+      } yield assertEquals(out, Some("one"))
+    }
+  }
+
+  test("a paced worker takes jobs no faster than its rate allows") {
+    withRig { rig =>
+      for {
+        _ <- List.range(0, 6).traverse_(n => rig.client.submit(echo, n.toString))
+        paced <- Worker.paced(rig.consumer, perSecond = 40.0d, burst = 1)
+        worker = Worker(paced, registry, rig.results)
+        started <- IO.monotonic
+        _ <- List.range(0, 4).traverse_(_ => worker.step)
+        ended <- IO.monotonic
+      } yield assert(
+        ended - started >= 60.millis,
+        s"four jobs at forty a second took only ${ended - started}",
+      )
     }
   }
 
