@@ -15,16 +15,29 @@ final case class Route(
 }
 
 /** The table a client reads to decide where a job goes. */
-final case class Routes(byTask: Map[TaskName, Route], default: Route) {
+final case class Routes(
+  byTask: Map[TaskName, Route],
+  default: Route,
+  router: Option[TaskName => Option[Route]] = None,
+  extra: Set[Destination] = Set.empty,
+) {
+
+  /** Asks this function first, which is the reference's callable router. */
+  def routedBy(decide: TaskName => Option[Route]): Routes = copy(router = Some(decide))
 
   def to(task: TaskName, route: Route): Routes = copy(byTask = byTask.updated(task, route))
 
+  /** Every destination a router may answer with must be declared too. */
+  def including(destinations: Set[Destination]): Routes = copy(extra = extra ++ destinations)
+
   def to(task: TaskName, destination: Destination): Routes = to(task, Route(destination))
 
-  def of(task: TaskName): Route = byTask.getOrElse(task, default)
+  def of(task: TaskName): Route =
+    router.flatMap(_(task)).orElse(byTask.get(task)).getOrElse(default)
 
   /** Every destination this table names, the default included. */
-  def destinations: Set[Destination] = byTask.values.map(_.destination).toSet + default.destination
+  def destinations: Set[Destination] =
+    byTask.values.map(_.destination).toSet ++ extra + default.destination
 
   /** Declares what this table names, and nothing it does not. */
   def declare[F[_]: Monad](admin: Admin[F]): F[Unit] =
