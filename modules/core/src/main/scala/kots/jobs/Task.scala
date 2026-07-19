@@ -11,10 +11,18 @@ trait Task[F[_], A, B] { self =>
   def result: Codec[B]
   def run(value: A): F[B]
 
+  /** The options this task is submitted under unless a caller says otherwise. */
+  def options: JobOptions = JobOptions.default
+
+  /** Whether a failure of this kind is worth offering the job again for. */
+  def retryable(error: Throwable): Boolean = true
+
   /** The same task seen as bytes, which is how a worker resolves it. */
   final def erased(implicit F: MonadThrow[F]): ErasedTask[F] =
     new ErasedTask[F] {
       val name: TaskName = self.name
+
+      override def retryable(error: Throwable): Boolean = self.retryable(error)
 
       def prepare(payload: Array[Byte]): Either[JobFailure, F[Array[Byte]]] =
         self.args
@@ -30,10 +38,20 @@ object Task {
   def of[F[_], A, B](taskName: TaskName, argument: Codec[A], produced: Codec[B])(
     effect: A => F[B]
   ): Task[F, A, B] =
+    retrying(taskName, argument, produced, _ => true)(effect)
+
+  /** The same, stating which failures are worth another attempt. */
+  def retrying[F[_], A, B](
+    taskName: TaskName,
+    argument: Codec[A],
+    produced: Codec[B],
+    again: Throwable => Boolean,
+  )(effect: A => F[B]): Task[F, A, B] =
     new Task[F, A, B] {
       val name: TaskName = taskName
       val args: Codec[A] = argument
       val result: Codec[B] = produced
+      override def retryable(error: Throwable): Boolean = again(error)
       def run(value: A): F[B] = effect(value)
     }
 }
@@ -41,6 +59,9 @@ object Task {
 /** A task whose argument and result are bytes, so many can share a registry. */
 trait ErasedTask[F[_]] {
   def name: TaskName
+
+  /** Whether a failure of this kind is worth offering the job again for. */
+  def retryable(error: Throwable): Boolean = true
 
   /** Parses the arguments, giving back the work still to be done. */
   def prepare(payload: Array[Byte]): Either[JobFailure, F[Array[Byte]]]
