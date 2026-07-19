@@ -37,6 +37,7 @@ object Reply {
   final case class Jobs(jobs: List[RunningJob]) extends Reply
   final case class Names(names: List[String]) extends Reply
   final case class Counts(counts: WorkerCounts) extends Reply
+  final case class Report(stats: WorkerStats) extends Reply
   final case class Where(state: Option[JobState]) extends Reply
   final case class Refused(reason: String) extends Reply
 }

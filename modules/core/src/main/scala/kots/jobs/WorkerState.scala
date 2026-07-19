@@ -9,11 +9,28 @@ import scala.concurrent.duration.FiniteDuration
 final case class RunningJob(id: JobId, task: TaskName, attempt: Int, since: FiniteDuration)
 
 /** What a worker has done since it started. */
-final case class WorkerCounts(received: Long, succeeded: Long, failed: Long, revoked: Long)
+final case class WorkerCounts(
+  received: Long,
+  succeeded: Long,
+  failed: Long,
+  revoked: Long,
+  byTask: Map[TaskName, Long],
+) {
+  def total: Long = succeeded + failed + revoked
+}
 
 object WorkerCounts {
-  val zero: WorkerCounts = WorkerCounts(0L, 0L, 0L, 0L)
+  val zero: WorkerCounts = WorkerCounts(0L, 0L, 0L, 0L, Map.empty)
 }
+
+/** What a worker says about itself when it is asked. */
+final case class WorkerStats(
+  counts: WorkerCounts,
+  active: Int,
+  reserved: Int,
+  poolSize: Int,
+  runningFor: FiniteDuration,
+)
 
 private[jobs] final case class Slot[F[_]](job: RunningJob, terminate: Deferred[F, Unit])
 
@@ -22,6 +39,7 @@ final class WorkerState[F[_]] private (
   reservedRef: Ref[F, Map[JobId, RunningJob]],
   activeRef: Ref[F, Map[JobId, Slot[F]]],
   countsRef: Ref[F, WorkerCounts],
+  startedAt: FiniteDuration,
 )(implicit F: Temporal[F]) {
 
   /** Jobs taken from the broker and not yet started. */
@@ -35,10 +53,24 @@ final class WorkerState[F[_]] private (
 
   def counts: F[WorkerCounts] = countsRef.get
 
+  /** Everything the reference's own stats command reports that applies here. */
+  def stats(poolSize: Int): F[WorkerStats] =
+    for {
+      held <- countsRef.get
+      running <- activeRef.get
+      waiting <- reservedRef.get
+      now <- F.monotonic
+    } yield WorkerStats(held, running.size, waiting.size, poolSize, now - startedAt)
+
   private[jobs] def reserve(job: JobEnvelope): F[Unit] =
     F.monotonic.flatMap { now =>
       reservedRef.update(_.updated(job.id, RunningJob(job.id, job.task, job.attempt, now))) *>
-        countsRef.update(c => c.copy(received = c.received + 1))
+        countsRef.update(c =>
+          c.copy(
+            received = c.received + 1,
+            byTask = c.byTask.updated(job.task, c.byTask.getOrElse(job.task, 0L) + 1),
+          )
+        )
     }
 
   private[jobs] def start(job: JobEnvelope): F[Deferred[F, Unit]] =
@@ -68,10 +100,11 @@ final class WorkerState[F[_]] private (
 
 object WorkerState {
 
-  def create[F[_]: Temporal]: F[WorkerState[F]] =
+  def create[F[_]](implicit F: Temporal[F]): F[WorkerState[F]] =
     (
       Ref.of[F, Map[JobId, RunningJob]](Map.empty),
       Ref.of[F, Map[JobId, Slot[F]]](Map.empty),
       Ref.of[F, WorkerCounts](WorkerCounts.zero),
-    ).mapN(new WorkerState(_, _, _))
+      F.monotonic,
+    ).mapN(new WorkerState(_, _, _, _))
 }

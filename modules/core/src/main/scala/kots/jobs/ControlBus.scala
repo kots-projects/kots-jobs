@@ -164,7 +164,8 @@ final class ControlDesk[F[_]] private (
       case Command.Reserved => state.reserved.map(Reply.Jobs)
       case Command.Scheduled => state.scheduled.map(Reply.Jobs)
       case Command.Registered => F.pure(Reply.Names(registry.names.map(_.value).toList.sorted))
-      case Command.Stats => state.counts.map(Reply.Counts)
+      case Command.Stats =>
+        adjustable.poolSize.flatMap(state.stats).map(Reply.Report)
       case Command.QueryJob(id) =>
         Results.read(results, id).map(held => Reply.Where(held.map(_.state)))
     }
