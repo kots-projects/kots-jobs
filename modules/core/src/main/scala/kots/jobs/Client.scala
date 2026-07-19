@@ -53,6 +53,35 @@ final class Client[F[_]] private (
       _ <- options.countdown.fold(producer.send(message))(producer.sendAfter(message, _))
     } yield new JobResult(id, task.result, store)
 
+  /** Publishes a chain: every step is given its identity before the first runs. */
+  def submit[A, B](chain: Chain[F, A, B], value: A): F[JobResult[F, B]] =
+    for {
+      first <- ids.next
+      later <- chain.tail.traverse(_ => ids.next)
+      steps = chain.tail.zip(later).map { case (step, id) => step.copy(id = id) }
+      last = steps.lastOption.map(_.id).getOrElse(first)
+      now <- F.realTime
+      head = chain.head
+      route = routes.of(head.task.name)
+      envelope = JobEnvelope(
+        first,
+        head.task.name,
+        head.task.args.encode(value),
+        head.options,
+        1,
+        head.options.expiresAfter.map(now + _),
+        head.stamps,
+        head.task.contentType,
+        steps,
+      )
+      producer <- F.fromOption(
+        producers.get(route.destination),
+        JobFailure.Unroutable(head.task.name, route.destination.name),
+      )
+      _ <- Results.record(store, JobRecord.pending(first, head.task.name)).void
+      _ <- producer.send(routed(envelope.message, route))
+    } yield new JobResult(last, chain.resultCodec, store)
+
   private def routed(message: Message[Array[Byte]], route: Route): Message[Array[Byte]] =
     route.priority
       .fold(message)(p => message.withProperties(message.properties.withPriority(p)))
