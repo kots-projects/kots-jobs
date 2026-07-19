@@ -16,10 +16,11 @@ trait Task[F[_], A, B] { self =>
     new ErasedTask[F] {
       val name: TaskName = self.name
 
-      def apply(payload: Array[Byte]): F[Array[Byte]] =
-        F.fromEither(self.args.decode(payload).leftMap(_ => JobFailure.Undecodable(self.name)))
-          .flatMap(self.run)
-          .map(self.result.encode)
+      def prepare(payload: Array[Byte]): Either[JobFailure, F[Array[Byte]]] =
+        self.args
+          .decode(payload)
+          .leftMap[JobFailure](_ => JobFailure.Undecodable(self.name))
+          .map(value => self.run(value).map(self.result.encode))
     }
 }
 
@@ -40,5 +41,11 @@ object Task {
 /** A task whose argument and result are bytes, so many can share a registry. */
 trait ErasedTask[F[_]] {
   def name: TaskName
-  def apply(payload: Array[Byte]): F[Array[Byte]]
+
+  /** Parses the arguments, giving back the work still to be done. */
+  def prepare(payload: Array[Byte]): Either[JobFailure, F[Array[Byte]]]
+
+  /** Parses and runs in one step, for a caller that settles neither apart. */
+  final def apply(payload: Array[Byte])(implicit F: MonadThrow[F]): F[Array[Byte]] =
+    F.fromEither(prepare(payload)).flatten
 }
