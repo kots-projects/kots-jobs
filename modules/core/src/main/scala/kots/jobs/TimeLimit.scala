@@ -9,3 +9,7 @@ final case class SoftTimeLimitExceeded(task: TaskName, limit: FiniteDuration)
 /** Raised where a job was stopped outright for running too long. */
 final case class TimeLimitExceeded(task: TaskName, limit: FiniteDuration)
   extends RuntimeException(s"${task.value} passed its hard limit of $limit")
+
+/** Raised where a job could no longer be settled, so it was stopped. */
+final case class LeaseLost(message: String)
+  extends RuntimeException(s"the hold on message $message could not be renewed")
