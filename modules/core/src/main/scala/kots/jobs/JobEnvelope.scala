@@ -15,8 +15,9 @@ final case class JobEnvelope(
   stamps: Set[Stamp] = Set.empty,
   contentType: ContentType = ContentType.default,
   continuation: List[Step] = Nil,
-  onSuccess: Option[Step] = None,
-  onError: Option[Step] = None,
+  onSuccess: List[Step] = Nil,
+  onError: List[Step] = Nil,
+  headers: Map[String, String] = Map.empty,
   chord: Option[ChordRef] = None,
   seal: Option[String] = None,
 ) {
@@ -26,6 +27,13 @@ final case class JobEnvelope(
 
   /** The same job, labelled so a whole branch can be revoked at once. */
   def stamped(stamp: Stamp): JobEnvelope = copy(stamps = stamps + stamp)
+
+  /** The same job, carrying a header of the caller's own. */
+  def carrying(name: String, value: String): JobEnvelope =
+    copy(headers = headers.updated(name, value))
+
+  /** Whether the job may not be started yet. */
+  def early(now: FiniteDuration): Boolean = options.notBefore.exists(_ > now)
 
 
   /** The message a producer publishes, identity carried as headers. */
@@ -41,14 +49,17 @@ final case class JobEnvelope(
         Map(JobEnvelope.contentTypeHeader -> contentType.value) ++
         (if (continuation.isEmpty) Map.empty
          else Map(JobEnvelope.continuationHeader -> Continuation.write(continuation))) ++
-        onSuccess.map(s => JobEnvelope.onSuccessHeader -> Continuation.write(List(s))) ++
-        onError.map(s => JobEnvelope.onErrorHeader -> Continuation.write(List(s))) ++
+        (if (onSuccess.isEmpty) Map.empty
+         else Map(JobEnvelope.onSuccessHeader -> Continuation.write(onSuccess))) ++
+        (if (onError.isEmpty) Map.empty
+         else Map(JobEnvelope.onErrorHeader -> Continuation.write(onError))) ++
+        headers.map { case (name, value) => s"${JobEnvelope.headerPrefix}$name" -> value } ++
         chord.toList.flatMap(c =>
           Map(
             JobEnvelope.chordIdHeader -> c.id.value,
             JobEnvelope.chordIndexHeader -> c.index.toString,
             JobEnvelope.chordSizeHeader -> c.size.toString,
-            JobEnvelope.chordCallbackHeader -> Continuation.write(List(c.callback)),
+            JobEnvelope.chordCallbackHeader -> Continuation.write(c.callback :: c.andThen),
           )
         ) ++
         stamps.map(s => s"${JobEnvelope.stampPrefix}${s.name}" -> s.value) ++
@@ -79,6 +90,7 @@ object JobEnvelope {
   val onSuccessHeader: String = "job-on-success"
   val onErrorHeader: String = "job-on-error"
   val sealHeader: String = "job-seal"
+  val headerPrefix: String = "job-header-"
   val chordIdHeader: String = "job-chord-id"
   val chordIndexHeader: String = "job-chord-index"
   val chordSizeHeader: String = "job-chord-size"
@@ -104,14 +116,19 @@ object JobEnvelope {
         }.toSet,
         headers.get(contentTypeHeader).map(ContentType(_)).getOrElse(ContentType.default),
         headers.get(continuationHeader).fold(List.empty[Step])(Continuation.read),
-        headers.get(onSuccessHeader).flatMap(Continuation.read(_).headOption),
-        headers.get(onErrorHeader).flatMap(Continuation.read(_).headOption),
+        headers.get(onSuccessHeader).fold(List.empty[Step])(Continuation.read),
+        headers.get(onErrorHeader).fold(List.empty[Step])(Continuation.read),
+        headers.collect {
+          case (name, value) if name.startsWith(headerPrefix) =>
+            name.drop(headerPrefix.length) -> value
+        },
         for {
           id <- headers.get(chordIdHeader).filter(_.nonEmpty)
           index <- headers.get(chordIndexHeader).flatMap(_.toIntOption)
           size <- headers.get(chordSizeHeader).flatMap(_.toIntOption).filter(_ > 0)
-          callback <- headers.get(chordCallbackHeader).flatMap(Continuation.read(_).headOption)
-        } yield ChordRef(ChordId(id), index, size, callback),
+          written <- headers.get(chordCallbackHeader).map(Continuation.read)
+          callback <- written.headOption
+        } yield ChordRef(ChordId(id), index, size, callback, written.drop(1)),
         headers.get(sealHeader).filter(_.nonEmpty),
       )
     }
