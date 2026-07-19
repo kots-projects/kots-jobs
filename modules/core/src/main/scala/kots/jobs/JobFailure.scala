@@ -23,6 +23,13 @@ object JobFailure {
   /** The table names no destination for this task. */
   final case class Unroutable(name: TaskName, destination: String)
     extends JobFailure(s"no producer open for ${name.value} at $destination")
+
+  /** The envelope carries no seal where one is required. */
+  final case class Unsealed(id: JobId) extends JobFailure(s"job ${id.value} carries no seal")
+
+  /** The envelope carries a seal that does not cover what arrived. */
+  final case class SealBroken(id: JobId, reason: String)
+    extends JobFailure(s"the seal on job ${id.value} does not hold: $reason")
 }
 
 /** Raised inside a job that was told to stop while it was running. */
