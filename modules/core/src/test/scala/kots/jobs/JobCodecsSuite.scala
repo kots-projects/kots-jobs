@@ -59,4 +59,33 @@ class JobCodecsSuite extends FunSuite {
     assertEquals(JobCodecs.revocation.decode("true"), Right(Revocation(terminate = true)))
     assert(JobCodecs.revocation.decode("maybe").isLeft)
   }
+
+  test("a last run round-trips and text that is not one is refused") {
+    val run = LastRun(java.time.Instant.ofEpochMilli(1000L), java.time.Instant.ofEpochMilli(2000L))
+    assertEquals(JobCodecs.lastRun.decode(JobCodecs.lastRun.encode(run)), Right(run))
+    assert(JobCodecs.lastRun.decode("nonsense").isLeft)
+    assert(JobCodecs.lastRun.decode("1|two").isLeft)
+    assert(JobCodecs.lastRun.decode("one|2").isLeft)
+  }
+
+  test("a lease round-trips and text that is not one is refused") {
+    val held = Lease("holder one", java.time.Instant.ofEpochMilli(3000L))
+    assertEquals(JobCodecs.lease.decode(JobCodecs.lease.encode(held)), Right(held))
+    assert(JobCodecs.lease.decode("nonsense").isLeft)
+    assert(JobCodecs.lease.decode("!!!|2").isLeft)
+  }
+
+  test("an entry name and a barrier identity refuse an empty value") {
+    assertEquals(JobCodecs.entryName.decode("beat"), Right("beat"))
+    assert(JobCodecs.entryName.decode("").isLeft)
+    assertEquals(JobCodecs.chordId.decode("c-1"), Right(ChordId("c-1")))
+    assert(JobCodecs.chordId.decode("").isLeft)
+  }
+
+  test("a barrier with no members and one with an unreadable member") {
+    val empty = ChordState(2, Map.empty)
+    assertEquals(JobCodecs.chordState.decode(JobCodecs.chordState.encode(empty)), Right(empty))
+    assert(JobCodecs.chordState.decode("2|notamember").isLeft)
+    assert(JobCodecs.chordState.decode("2|x=abc").isLeft)
+  }
 }
