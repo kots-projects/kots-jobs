@@ -16,3 +16,7 @@ object JobFailure {
   final case class Undecodable(name: TaskName)
     extends JobFailure(s"arguments do not parse for ${name.value}")
 }
+
+/** Raised inside a job that was told to stop while it was running. */
+final case class JobRevoked(id: JobId, task: TaskName)
+  extends RuntimeException(s"job ${id.value} of ${task.value} was revoked")
