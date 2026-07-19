@@ -82,6 +82,58 @@ final class Client[F[_]] private (
       _ <- producer.send(routed(envelope.message, route))
     } yield new JobResult(last, chain.resultCodec, store)
 
+  /** Publishes every member of a group at once. */
+  def submit[A, B](group: Group[F, A, B], value: A): F[GroupResult[F, B]] =
+    published(group, value, None).map(ids => new GroupResult(ids, group.resultCodec, store))
+
+  /** Publishes a group and the job that runs on everything it produces. */
+  def submit[A, B, C](chord: Chord[F, A, B, C], value: A): F[JobResult[F, C]] =
+    for {
+      barrier <- ids.next
+      callbackId <- ids.next
+      callback = chord.callback.step(callbackId)
+      _ <- published(chord.group, value, Some(ChordId(barrier.value) -> callback))
+    } yield new JobResult(callbackId, chord.callback.task.result, store)
+
+  private def published[A, B](
+    group: Group[F, A, B],
+    value: A,
+    barrier: Option[(ChordId, Step)],
+  ): F[List[JobId]] =
+    for {
+      now <- F.realTime
+      members <- group.members.zipWithIndex.traverse { case (member, index) =>
+        ids.next.map(id => (member, index, id))
+      }
+      _ <- members.traverse_ { case (member, index, id) =>
+        val route = routes.of(member.task.name)
+        val envelope = JobEnvelope(
+          id,
+          member.task.name,
+          member.bound.map(member.task.args.encode).getOrElse(member.task.args.encode(value)),
+          member.options,
+          1,
+          member.options.expiresAfter.map(now + _),
+          member.stamps,
+          member.task.contentType,
+          Nil,
+          None,
+          None,
+          barrier.map { case (chordId, callback) =>
+            ChordRef(chordId, index, group.size, callback)
+          },
+        )
+        for {
+          producer <- F.fromOption(
+            producers.get(route.destination),
+            JobFailure.Unroutable(member.task.name, route.destination.name),
+          )
+          _ <- Results.record(store, JobRecord.pending(id, member.task.name)).void
+          _ <- producer.send(routed(envelope.message, route))
+        } yield ()
+      }
+    } yield members.map(_._3)
+
   private def routed(message: Message[Array[Byte]], route: Route): Message[Array[Byte]] =
     route.priority
       .fold(message)(p => message.withProperties(message.properties.withPriority(p)))
