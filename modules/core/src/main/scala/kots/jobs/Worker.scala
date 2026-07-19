@@ -5,6 +5,7 @@ import cats.syntax.all._
 import kots.cache.Cache
 import kots.messaging._
 
+import java.time.Instant
 import scala.concurrent.duration.FiniteDuration
 
 /** Runs the jobs a consumer hands out and records what became of them. */
@@ -19,7 +20,16 @@ final class Worker[F[_]] private (
   val state: Option[WorkerState[F]],
   barrier: Option[Cache[F, ChordId, ChordState]],
   val adjustable: Option[Adjustable[F]],
+  events: Events[F],
+  name: String,
 )(implicit F: Temporal[F]) {
+
+  /** Tells the feed, unless this worker has been told to stay quiet. */
+  private def say(event: Instant => JobEvent): F[Unit] =
+    adjustable.fold(F.pure(true))(_.eventsEnabled).flatMap {
+      case false => F.unit
+      case true => F.realTimeInstant.flatMap(now => events.emit(event(now)))
+    }
 
   private val handling: Handling =
     settings.lease.fold(Worker.handling)(lease => Worker.handling.renewingEvery(lease / 2))
@@ -75,7 +85,9 @@ final class Worker[F[_]] private (
     F.fromEither(JobEnvelope.read(envelope)).flatMap(run)
 
   private def run(job: JobEnvelope): F[Settlement] =
-    state.traverse_(_.reserve(job)) *> decide(job)
+    state.traverse_(_.reserve(job)) *>
+      say(JobEvent.Received(job.id, job.task, name, _)) *>
+      decide(job)
 
   private def decide(job: JobEnvelope): F[Settlement] =
     F.realTime.flatMap { now =>
@@ -88,7 +100,8 @@ final class Worker[F[_]] private (
     }
 
   private def revoke(job: JobEnvelope): F[Settlement] =
-    write(job, JobRecord.at(job.id, job.task, JobState.Revoked, job.attempt)) *>
+    say(JobEvent.Revoked(job.id, job.task, name, _)) *>
+      write(job, JobRecord.at(job.id, job.task, JobState.Revoked, job.attempt)) *>
       state.traverse_(_.finish(job, JobState.Revoked)).as(Settlement.Done: Settlement)
 
   private def attempt(job: JobEnvelope): F[Settlement] = {
@@ -103,16 +116,21 @@ final class Worker[F[_]] private (
           if (job.options.trackStarted)
             write(job, JobRecord.at(job.id, job.task, JobState.Started, job.attempt))
           else F.unit
+        _ <- say(JobEvent.Started(job.id, job.task, name, _))
+        began <- F.monotonic
         _ <- adjustable.traverse_(_.paced(job.task))
         produced <- watched(job, bounded(job, running))
         _ <- write(job, JobRecord.succeeded(job.id, job.task, job.attempt, produced))
+        ended <- F.monotonic
+        _ <- say(JobEvent.Succeeded(job.id, job.task, name, _, (ended - began).toMillis))
         _ <- state.traverse_(_.finish(job, JobState.Success))
         _ <- carryOn(job, produced)
       } yield Settlement.Done: Settlement
 
     work.handleErrorWith {
       case failure: JobFailure =>
-        write(job, JobRecord.rejected(job.id, job.task, job.attempt, JobError.of(failure))) *>
+        say(JobEvent.Rejected(job.id, job.task, name, _, failure.getClass.getName)) *>
+          write(job, JobRecord.rejected(job.id, job.task, job.attempt, JobError.of(failure))) *>
           state.traverse_(_.finish(job, JobState.Rejected)) *>
           F.raiseError[Settlement](failure)
       case _: JobRevoked =>
@@ -145,11 +163,13 @@ final class Worker[F[_]] private (
             JobOptions.retryBackoff.next[F](job.attempt)(F, entropy)
           )(F.pure)
           _ <- producer.sendAfter(job.nextAttempt.message, delay)
+          _ <- say(JobEvent.Retried(job.id, job.task, name, _, job.attempt))
           _ <- state.traverse_(_.finish(job, JobState.Retry))
         } yield Settlement.Done: Settlement
       case _ =>
         val failure = JobError.of(error)
-        write(job, JobRecord.failed(job.id, job.task, job.attempt, failure)) *>
+        say(JobEvent.Failed(job.id, job.task, name, _, failure.kind)) *>
+          write(job, JobRecord.failed(job.id, job.task, job.attempt, failure)) *>
           stop(job, failure) *>
           state.traverse_(_.finish(job, JobState.Failure)) *>
           F.raiseError[Settlement](error)
@@ -275,7 +295,7 @@ object Worker {
     store: Cache[F, JobId, JobRecord],
     settings: WorkerSettings = WorkerSettings.default,
   ): Worker[F] =
-    new Worker(consumer, registry, store, settings, None, Entropy.const[F](0.5d), None, None, None, None)
+    new Worker(consumer, registry, store, settings, None, Entropy.const[F](0.5d), None, None, None, None, Events.noop[F], "worker")
 
   /** A worker that offers a failed job again itself, on its own budget. */
   def retrying[F[_]: Temporal](
@@ -296,7 +316,7 @@ object Worker {
     settings: WorkerSettings,
     entropy: Entropy[F],
   ): Worker[F] =
-    new Worker(consumer, registry, store, settings, Some(producer), entropy, None, None, None, None)
+    new Worker(consumer, registry, store, settings, Some(producer), entropy, None, None, None, None, Events.noop[F], "worker")
 
   /** A worker that can say what it is doing and be told to stop a job. */
   def overseen[F[_]: Temporal](
@@ -318,6 +338,8 @@ object Worker {
         Some(state),
         None,
         None,
+        Events.noop[F],
+        "worker",
       )
     )
 
@@ -349,6 +371,31 @@ object Worker {
       None,
       Some(barrier),
       None,
+      Events.noop[F],
+      "worker",
+    )
+
+  /** A managed worker that says nothing to a feed. */
+  def managed[F[_]: Temporal](
+    consumer: Consumer[F, Array[Byte]],
+    producer: Producer[F, Array[Byte]],
+    registry: Registry[F],
+    store: Cache[F, JobId, JobRecord],
+    revocations: Revocations[F],
+    adjustable: Adjustable[F],
+    barrier: Option[Cache[F, ChordId, ChordState]],
+  ): F[Worker[F]] =
+    managed(
+      consumer,
+      producer,
+      registry,
+      store,
+      revocations,
+      adjustable,
+      barrier,
+      Events.noop[F],
+      "worker",
+      WorkerSettings.default,
     )
 
   /** A worker whose limits, pool and lifetime a control desk may change. */
@@ -360,7 +407,9 @@ object Worker {
     revocations: Revocations[F],
     adjustable: Adjustable[F],
     barrier: Option[Cache[F, ChordId, ChordState]],
-    settings: WorkerSettings = WorkerSettings.default,
+    events: Events[F],
+    name: String,
+    settings: WorkerSettings,
   ): F[Worker[F]] =
     WorkerState.create[F].map(state =>
       new Worker(
@@ -374,6 +423,8 @@ object Worker {
         Some(state),
         barrier,
         Some(adjustable),
+        events,
+        name,
       )
     )
 }
