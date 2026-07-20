@@ -2,7 +2,7 @@ package kots.jobs.protocol
 
 import io.circe.{Json, parser}
 import kots.jobs._
-import kots.messaging.{Envelope, Message, MessageProperties}
+import kots.messaging.{Destination, Envelope, Message, MessageProperties}
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.format.DateTimeFormatter
@@ -25,8 +25,8 @@ object TaskProtocolV2 {
     catch { case _: RuntimeException => None }
 
   /** Writes a job as a message the reference implementation would execute.
-    * The arguments are carried as the single positional argument the codec
-    * produced, because a typed task has one. */
+    * A job whose arguments are already a json array crosses as that list of
+    * positional arguments; anything else crosses as a list of one. */
   def write(job: JobEnvelope, origin: String): Message[Array[Byte]] = {
     val headers = List(
       "lang" -> text("py"),
@@ -55,8 +55,8 @@ object TaskProtocolV2 {
     )
 
     val body = Json.arr(
-      Json.arr(text(new String(job.args, UTF_8))),
-      Json.obj(),
+      positional(job),
+      keywords(job),
       Json.obj(
         "callbacks" -> Json.Null,
         "errbacks" -> Json.Null,
@@ -73,9 +73,22 @@ object TaskProtocolV2 {
       None,
       MessageProperties.default
         .withContentType(contentType.value)
-        .withCorrelationId(job.id.value),
+        .withCorrelationId(job.id.value)
+        .withReplyTo(Destination(job.id.value))
+        .withPersistent(true)
+        .withPriority(0),
     )
   }
+
+  /** The positional arguments this job crosses with. */
+  private def positional(job: JobEnvelope): Json = {
+    val written = new String(job.args, UTF_8)
+    parser.parse(written).toOption.filter(_.isArray).getOrElse(Json.arr(text(written)))
+  }
+
+  /** The keyword arguments this job crosses with. */
+  private def keywords(job: JobEnvelope): Json =
+    job.keywords.flatMap(parser.parse(_).toOption).filter(_.isObject).getOrElse(Json.obj())
 
   /** Reads a message the reference implementation wrote. A message that is
     * not one is a parse failure, never a guess. */
@@ -92,11 +105,10 @@ object TaskProtocolV2 {
         .parse(new String(envelope.message.payload, UTF_8))
         .left
         .map(_ => JobFailure.Undecodable(TaskName(task)))
-      args <- body.asArray
-        .flatMap(_.headOption)
-        .flatMap(_.asArray)
-        .toRight(JobFailure.Undecodable(TaskName(task)))
-      first = args.headOption.flatMap(_.asString).getOrElse("")
+      parts <- body.asArray.filter(_.length >= 2).toRight(JobFailure.Undecodable(TaskName(task)))
+      args <- parts.headOption.flatMap(_.asArray).toRight(JobFailure.Undecodable(TaskName(task)))
+      written = Json.arr(args.toSeq: _*).noSpaces
+      keywords = parts.lift(1).flatMap(_.asObject).map(Json.fromJsonObject(_).noSpaces).filter(_ != "{}")
       retries = headers.get("retries").flatMap(_.toIntOption).getOrElse(0)
       limits = headers.get("timelimit").flatMap(parser.parse(_).toOption).flatMap(_.asArray)
       hard = limits.flatMap(_.lift(0)).flatMap(_.asNumber).map(_.toDouble.toLong.seconds)
@@ -113,16 +125,38 @@ object TaskProtocolV2 {
     } yield JobEnvelope(
       JobId(id),
       TaskName(task),
-      first.getBytes(UTF_8),
+      written.getBytes(UTF_8),
       JobOptions.default.copy(
         ignoreResult = headers.get("ignore_result").contains("true"),
         softTimeLimit = soft,
         hardTimeLimit = hard,
       ),
       retries + 1,
-      headers.get("expires").filter(_.nonEmpty).flatMap(read),
+      headers.get("expires").filter(_.nonEmpty).filter(_ != "null").flatMap(read),
       stamps,
       contentType,
+      Nil,
+      Nil,
+      Nil,
+      headers.filterNot { case (name, value) => TaskProtocolV2.known(name) || value == "null" },
+      keywords,
     )
   }
+
+  /** The headers this codec reads itself. Anything else a foreign producer
+    * sent is carried through rather than dropped. */
+  private[protocol] val known: Set[String] =
+    Set(
+      "lang",
+      "task",
+      "id",
+      "root_id",
+      "retries",
+      "timelimit",
+      "eta",
+      "expires",
+      "ignore_result",
+      "stamps",
+      "stamped_headers",
+    )
 }

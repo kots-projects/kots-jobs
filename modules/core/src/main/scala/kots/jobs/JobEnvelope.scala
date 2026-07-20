@@ -18,6 +18,7 @@ final case class JobEnvelope(
   onSuccess: List[Step] = Nil,
   onError: List[Step] = Nil,
   headers: Map[String, String] = Map.empty,
+  keywords: Option[String] = None,
   chord: Option[ChordRef] = None,
   seal: Option[String] = None,
 ) {
@@ -64,6 +65,7 @@ final case class JobEnvelope(
         ) ++
         stamps.map(s => s"${JobEnvelope.stampPrefix}${s.name}" -> s.value) ++
         seal.map(JobEnvelope.sealHeader -> _) ++
+        keywords.map(JobEnvelope.keywordsHeader -> _) ++
         JobOptions.headers(options),
       None,
     )
@@ -91,6 +93,7 @@ object JobEnvelope {
   val onErrorHeader: String = "job-on-error"
   val sealHeader: String = "job-seal"
   val headerPrefix: String = "job-header-"
+  val keywordsHeader: String = "job-keywords"
   val chordIdHeader: String = "job-chord-id"
   val chordIndexHeader: String = "job-chord-index"
   val chordSizeHeader: String = "job-chord-size"
@@ -122,6 +125,7 @@ object JobEnvelope {
           case (name, value) if name.startsWith(headerPrefix) =>
             name.drop(headerPrefix.length) -> value
         },
+        headers.get(keywordsHeader).filter(_.nonEmpty),
         for {
           id <- headers.get(chordIdHeader).filter(_.nonEmpty)
           index <- headers.get(chordIndexHeader).flatMap(_.toIntOption)
