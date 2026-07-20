@@ -1,0 +1,15 @@
+= Protocol fixtures
+
+Copied verbatim from the independent Java implementation at ../celery4j,
+which captured them as follows:
+
+- `v2-captured-example.json` is a capture: the bytes a producer of the
+  original Python implementation wrote to a queue, taken by that project's
+  live suite and committed unchanged. It carries headers neither
+  implementation invented.
+- `v2-documented-example.json` is written from the published protocol
+  document rather than captured.
+
+A fixture is never edited to make a test pass. A test that disagrees with a
+fixture is a defect in this code, or a defect in the fixture's provenance;
+the second is fixed by capturing again, never by editing.
