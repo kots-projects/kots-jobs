@@ -23,6 +23,10 @@ object Dependencies {
   val circeCore = "io.circe" %% "circe-core" % "0.14.16"
   val circeParser = "io.circe" %% "circe-parser" % "0.14.16"
 
+  // The independent implementation this project proves its wire format
+  // against, and the one library its protocol code needs at run time.
+  val jacksonDatabind = "com.fasterxml.jackson.core" % "jackson-databind" % "2.17.2"
+
   val fs2Core = "co.fs2" %% "fs2-core" % "3.14.0"
   val zio = "dev.zio" %% "zio" % "2.1.26" % Test
   val zioInteropCats = "dev.zio" %% "zio-interop-cats" % "23.1.0.13" % Test
