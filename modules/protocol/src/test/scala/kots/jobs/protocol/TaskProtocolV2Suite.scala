@@ -25,19 +25,28 @@ class TaskProtocolV2Suite extends FunSuite {
       "id",
       "root_id",
       "retries",
-      "timelimit",
-      "eta",
-      "expires",
-      "group",
-      "parent_id",
       "origin",
       "ignore_result",
-      "argsrepr",
-      "kwargsrepr",
-      "shadow",
-      "stamped_headers",
       "stamps",
     ).foreach(name => assert(headers.contains(name), s"$name is not a header"))
+    List("eta", "expires", "group", "parent_id", "shadow", "timelimit", "stamped_headers")
+      .foreach(name =>
+        assertEquals(
+          headers.get(name),
+          None,
+          s"$name has nothing to say here, and a transport carrying text would send the word null",
+        )
+      )
+  }
+
+  test("the arguments are not repeated into a header for a monitor to read") {
+    val headers = TaskProtocolV2.write(job, "worker@host").headers
+    assertEquals(
+      headers.get("argsrepr"),
+      None,
+      "the reference repeats its arguments into a header; this project does not, because that is argument contents",
+    )
+    assertEquals(headers.get("kwargsrepr"), None)
     assertEquals(headers.get("lang"), Some("py"))
     assertEquals(headers.get("task"), Some("proj.tasks.add"))
     assertEquals(headers.get("id"), Some("j-1"))
