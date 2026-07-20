@@ -1,7 +1,7 @@
 package kots.jobs
 
 import cats.effect.IO
-import cats.effect.kernel.{Ref, Resource}
+import cats.effect.kernel.{Deferred, Ref, Resource}
 import cats.syntax.all._
 import kots.cache.Cache
 import kots.cache.mem.MemCache
@@ -2358,17 +2358,18 @@ abstract class JobsContract extends CatsEffectSuite {
 
   test("a worker released with a deadline gives up on what outlives it") {
     withRig { rig =>
-      Ref.of[IO, Boolean](false).flatMap { cleaned =>
+      (Ref.of[IO, Boolean](false), Deferred[IO, Unit]).tupled.flatMap { case (cleaned, started) =>
         val endless: Task[IO, String, String] =
           Task.of(TaskName("endless"), Codecs.text, Codecs.text)(value =>
-            (IO.sleep(1.hour).as(value)).onCancel(cleaned.set(true))
+            (started.complete(()).attempt *> IO.sleep(1.hour).as(value))
+              .onCancel(cleaned.set(true))
           )
         val settings = WorkerSettings.default.drainingWithin(60.millis)
         for {
           _ <- rig.client.submit(endless, "one")
           _ <- Worker(rig.consumer, registry.register(endless), rig.results, settings)
             .serve
-            .use(_ => IO.sleep(80.millis))
+            .use(_ => started.get.timeoutTo(20.seconds, IO.unit))
           tidied <- cleaned.get
         } yield assertEquals(tidied, true, "a drain with a deadline waited for ever")
       }
