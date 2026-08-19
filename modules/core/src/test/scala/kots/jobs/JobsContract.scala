@@ -599,15 +599,16 @@ abstract class JobsContract extends CatsEffectSuite {
     withRig { rig =>
       assume(rig.capabilities.has(Capability.LeaseExtension), "the broker has no lease to lapse")
       val lease = 100.millis
-      val slow: Task[IO, String, String] =
-        Task.of(TaskName("slow"), Codecs.text, Codecs.text)(value => IO.sleep(400.millis).as(value))
       val held = ConsumerSettings.default.withBackoff(Backoff.none).withLease(lease)
-      (rig.broker.consumer(rig.destination, held), rig.broker.consumer(rig.destination, held)).tupled.use {
-        case (first, second) =>
+      (rig.broker.consumer(rig.destination, held), rig.broker.consumer(rig.destination, held), Deferred[IO, Unit].toResource).tupled.use {
+        case (first, second, began) =>
+          val slow: Task[IO, String, String] =
+            Task.of(TaskName("slow"), Codecs.text, Codecs.text)(_ => began.complete(()) *> IO.never[String])
           for {
             _ <- rig.client.submit(slow, "one")
             running <- Worker(first, registry.register(slow), rig.results).step.start
-            _ <- IO.sleep(250.millis)
+            _ <- began.get
+            _ <- IO.sleep(lease * 3)
             offered <- second.receive
             _ <- running.cancel
           } yield assert(offered.isDefined, "an unrenewed lease did not lapse")
