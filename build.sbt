@@ -56,16 +56,10 @@ lazy val compat = project
   .settings(name := "kots-jobs-compat", publish / skip := true)
   .settings(coverageMinimumStmtTotal := 0, coverageFailOnMinimum := false)
   .settings(resolvers += Resolver.mavenLocal)
-  .settings(libraryDependencies ++= Seq(messagingAmqp, jacksonDatabind % Test))
-  // The independent implementation, read from the sibling directory the way
-  // ADR-02 reads the others. It is not published anywhere this build can
-  // resolve, so it is taken as a file.
-  .settings(
-    Test / unmanagedJars ++= {
-      val jar = baseDirectory.value / ".." / ".." / ".." / "celery4j" / "target" / "celery4j-1.0.0.jar"
-      if (jar.exists) Seq(Attributed.blank(jar)) else Seq.empty
-    }
-  )
+  .settings(libraryDependencies ++= Seq(
+    "io.github.andreoss" % "celery4j" % "1.3.1",
+    messagingAmqp, jacksonDatabind % Test,
+  ))
   .settings(Test / fork := true, Test / parallelExecution := false)
   .dependsOn(core % "compile->compile;test->test", protocol, json, mem % "test->compile")
 
