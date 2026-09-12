@@ -9,12 +9,12 @@ object Dependencies {
 
   val siblingVersion = "0.1.0-SNAPSHOT"
 
-  val messagingCore = "kots.messaging" %% "kots-messaging-core" % siblingVersion
-  val messagingMem = "kots.messaging" %% "kots-messaging-mem" % siblingVersion
-  val cacheCore = "kots.cache" %% "kots-cache-core" % siblingVersion
-  val cacheMem = "kots.cache" %% "kots-cache-mem" % siblingVersion
-  val cacheRedis = "kots.cache" %% "kots-cache-redis" % siblingVersion
-  val messagingAmqp = "kots.messaging" %% "kots-messaging-amqp" % siblingVersion
+  val messagingCore = "io.github.kots-projects.messaging" %% "kots-messaging-core" % siblingVersion
+  val messagingMem = "io.github.kots-projects.messaging" %% "kots-messaging-mem" % siblingVersion
+  val cacheCore = "io.github.kots-projects.cache" %% "kots-cache-core" % siblingVersion
+  val cacheMem = "io.github.kots-projects.cache" %% "kots-cache-mem" % siblingVersion
+  val cacheRedis = "io.github.kots-projects.cache" %% "kots-cache-redis" % siblingVersion
+  val messagingAmqp = "io.github.kots-projects.messaging" %% "kots-messaging-amqp" % siblingVersion
 
   val http4sVersion = "0.23.30"
   val http4sServer = "org.http4s" %% "http4s-ember-server" % http4sVersion
@@ -34,7 +34,7 @@ object Dependencies {
   val prometheusCore = "io.prometheus" % "prometheus-metrics-core" % "1.9.0"
   val prometheusHttpServer =
     "io.prometheus" % "prometheus-metrics-exporter-httpserver" % "1.9.0"
-  val oauth2Jose = "kots.oauth2" %% "kots-oauth2-jose" % siblingVersion
+  val oauth2Jose = "io.github.kots-projects.oauth2" %% "kots-oauth2-jose" % siblingVersion
 
   val scala213 = "2.13.18"
   val scala3 = "3.3.8"
