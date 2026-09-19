@@ -79,10 +79,7 @@ private[jobs] object CronField {
   ): Either[ScheduleError, Int] = {
     val read =
       if (token.startsWith("-")) None
-      else
-        token.toIntOption.orElse(names.get(token.take(3).toLowerCase)).orElse(
-          if (token.isEmpty) None else None
-        )
+      else token.toIntOption.orElse(names.get(token.take(3).toLowerCase))
     read match {
       case None => Left(ScheduleError(s"not a value this field takes"))
       case Some(value) if value < min => Left(ScheduleError(s"below this field's first value"))
