@@ -93,7 +93,6 @@ No event, metric or error carries anything a job was given.
 
 == Build and test
 
-    ./scripts/publish-siblings.sh
     sbt -batch +test
 
 The unit tier needs nothing running. The bound tier and the metrics scrape
