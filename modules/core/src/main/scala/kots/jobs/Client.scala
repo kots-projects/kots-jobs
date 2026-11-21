@@ -93,8 +93,9 @@ final class Client[F[_]] private (
         producers.get(route.destination),
         JobFailure.Unroutable(head.name, route.destination.name),
       )
+      sealed_ <- signer.seal(envelope)
       _ <- Results.record(store, JobRecord.pending(first, head.name)).void
-      _ <- producer.send(routed(envelope.message, route))
+      _ <- producer.send(routed(sealed_.message, route))
       _ <- sent(first, head.name)
     } yield new JobResult(last, chain.resultCodec, store)
 
