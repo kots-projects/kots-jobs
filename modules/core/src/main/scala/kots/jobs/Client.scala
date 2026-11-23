@@ -95,7 +95,8 @@ final class Client[F[_]] private (
       )
       sealed_ <- signer.seal(envelope)
       _ <- if (head.options.ignoreResult) F.unit else Results.record(store, JobRecord.pending(first, head.name)).void
-      _ <- producer.send(routed(sealed_.message, route))
+      message = routed(sealed_.message, route)
+      _ <- head.options.countdown.fold(producer.send(message))(producer.sendAfter(message, _))
       _ <- sent(first, head.name)
     } yield new JobResult(last, chain.resultCodec, store)
 
@@ -198,7 +199,8 @@ final class Client[F[_]] private (
           )
           sealed_ <- signer.seal(envelope)
           _ <- if (member.options.ignoreResult) F.unit else Results.record(store, JobRecord.pending(id, member.name)).void
-          _ <- producer.send(routed(sealed_.message, route))
+          message = routed(sealed_.message, route)
+          _ <- member.options.countdown.fold(producer.send(message))(producer.sendAfter(message, _))
           _ <- sent(id, member.name)
         } yield ()
       }
