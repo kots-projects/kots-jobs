@@ -278,7 +278,7 @@ final class Worker[F[_]] private (
               step.argsGiven(produced),
               job.options,
               1,
-              None,
+              job.expiresAt,
               job.stamps,
               step.contentType,
               rest,
@@ -289,7 +289,7 @@ final class Worker[F[_]] private (
         case Nil => Nil
       }
       val watching = job.onSuccess.map(step =>
-        JobEnvelope(step.id, step.task, step.argsGiven(produced), job.options, 1, None, job.stamps, step.contentType)
+        JobEnvelope(step.id, step.task, step.argsGiven(produced), job.options, 1, job.expiresAt, job.stamps, step.contentType)
       )
       (next ++ watching.toList).traverse_(envelope => producer.send(envelope.message)) *>
         counted(job, produced, producer)
@@ -312,7 +312,7 @@ final class Worker[F[_]] private (
               chord.callback.args.getOrElse(Wire.listOf(Wire.bytes).encode(all)),
               job.options,
               1,
-              None,
+              job.expiresAt,
               job.stamps,
               chord.callback.contentType,
               chord.andThen,
@@ -335,7 +335,7 @@ final class Worker[F[_]] private (
             step.args.getOrElse(Wire.jobError.encode(failure)),
             job.options,
             1,
-            None,
+            job.expiresAt,
             job.stamps,
             step.contentType,
           )
